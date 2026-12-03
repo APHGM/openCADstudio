@@ -111,18 +111,21 @@ ocs_plugin_api::export_plugin!(SurfacePlugin);
 // 3. Write one Face3D per triangle on the TIN layer.
 
 fn cmd_tin_build(host: &mut dyn HostApi) {
-    // Collect 3D points from all POINT entities in the document
-    let points = collect_survey_points(host);
+    let (points, counts) = collect_survey_points(host);
+    // Report what was found per entity type to help debugging
+    host.push_info(&format!(
+        "TIN_BUILD: found {} POINT, {} LINE, {} LWPOLYLINE, {} 3DFACE → {} unique XY vertices",
+        counts[0], counts[1], counts[2], counts[3], points.len()
+    ));
     if points.len() < 3 {
-        host.push_error(&format!(
-            "TIN_BUILD: need at least 3 POINT entities (found {}). \
-             Add survey points or import a CSV as POINT entities.",
-            points.len()
-        ));
+        host.push_error(
+            "TIN_BUILD: need at least 3 vertices with elevation. \
+             Open a DWG/DXF with survey data (POINT, LINE, LWPOLYLINE or 3DFACE entities).",
+        );
         return;
     }
 
-    host.push_info(&format!("TIN_BUILD: triangulating {} survey points…", points.len()));
+    host.push_info(&format!("TIN_BUILD: triangulating {} survey vertices…", points.len()));
 
     // Delaunay triangulation on XY
     let del_pts: Vec<DelPoint> = points.iter()
@@ -297,33 +300,84 @@ fn cmd_tin_clear(host: &mut dyn HostApi) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Collect all POINT entities from the document as [x, y, z] arrays.
-fn collect_survey_points(host: &mut dyn HostApi) -> Vec<[f64; 3]> {
-    let mut pts = Vec::new();
+/// Collect 3D vertices from all entity types in the document that carry
+/// real Z data: POINT (spot heights), LINE, LWPOLYLINE, 3DFACE.
+/// Returns each unique XY location (1 mm grid) as [x, y, z].
+fn collect_survey_points(host: &mut dyn HostApi) -> (Vec<[f64; 3]>, [usize; 4]) {
+    let mut pts: Vec<[f64; 3]> = Vec::new();
+    // counts: [points, lines, lwpolylines, face3d]
+    let mut counts = [0usize; 4];
+
+    // ── POINT entities (spot heights) ────────────────────────────────────────
+    query_all(host, "POINT", &mut |e| {
+        if let EntityType::Point(p) = e {
+            pts.push([p.location.x, p.location.y, p.location.z]);
+            counts[0] += 1;
+        }
+    });
+
+    // ── LINE entities (pick up start + end Z) ────────────────────────────────
+    query_all(host, "LINE", &mut |e| {
+        if let EntityType::Line(l) = e {
+            // Only use lines that have real Z data (not flat 2D lines)
+            let z_range = (l.start.z - l.end.z).abs();
+            if l.start.z.abs() > 1e-6 || l.end.z.abs() > 1e-6 || z_range > 1e-6 {
+                pts.push([l.start.x, l.start.y, l.start.z]);
+                pts.push([l.end.x,   l.end.y,   l.end.z]);
+                counts[1] += 1;
+            }
+        }
+    });
+
+    // ── LWPOLYLINE entities (survey strings, breaklines) ─────────────────────
+    query_all(host, "LWPOLYLINE", &mut |e| {
+        if let EntityType::LwPolyline(pl) = e {
+            let z = pl.elevation;
+            if z.abs() > 1e-6 || pl.vertices.iter().any(|_| true) {
+                for v in &pl.vertices {
+                    pts.push([v.location.x, v.location.y, z]);
+                }
+                if !pl.vertices.is_empty() { counts[2] += 1; }
+            }
+        }
+    });
+
+    // ── 3DFACE entities (existing TIN or imported mesh) ──────────────────────
+    query_all(host, "3DFACE", &mut |e| {
+        if let EntityType::Face3D(f) = e {
+            pts.push([f.first_corner.x,  f.first_corner.y,  f.first_corner.z]);
+            pts.push([f.second_corner.x, f.second_corner.y, f.second_corner.z]);
+            pts.push([f.third_corner.x,  f.third_corner.y,  f.third_corner.z]);
+            counts[3] += 1;
+        }
+    });
+
+    // Deduplicate XY to 1 mm grid
+    let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+    pts.retain(|p| {
+        let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64);
+        seen.insert(key)
+    });
+    (pts, counts)
+}
+
+/// Paginate through all entities of `type_name`, calling `cb` for each.
+fn query_all(host: &mut dyn HostApi, type_name: &str, cb: &mut dyn FnMut(&EntityType)) {
     let mut offset = 0u64;
     loop {
-        let q = format!(r#"{{"type":"POINT","limit":1000,"offset":{offset}}}"#);
+        let q = format!(r#"{{"type":"{type_name}","limit":2000,"offset":{offset}}}"#);
         let page = match host.query_entities(&q) {
             Ok(p) => p,
             Err(_) => break,
         };
         for e in &page.entities {
-            if let EntityType::Point(p) = e {
-                pts.push([p.location.x, p.location.y, p.location.z]);
-            }
+            cb(e);
         }
         match page.next_offset {
             Some(next) => offset = next,
             None => break,
         }
     }
-    // Deduplicate XY (keep first by rounding to 1 mm)
-    let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
-    pts.retain(|p| {
-        let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64);
-        seen.insert(key)
-    });
-    pts
 }
 
 /// Intersect a triangle with a horizontal plane at Z=level.
