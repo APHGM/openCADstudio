@@ -342,9 +342,24 @@ impl InteractiveCommand for TinBuildCommand {
             .map(|(pt, _)| *pt)
             .collect();
 
-        // Add boundary / void ring vertices as hard constraints
+        // Add boundary / void ring vertices + densified edges as hard constraints
         for ring in boundary_rings.iter().chain(void_rings.iter()) {
-            pts.extend(ring.iter().copied());
+            let n = ring.len();
+            for i in 0..n {
+                let a = ring[i];
+                let b = ring[(i + 1) % n];
+                pts.push(a);
+                // Inline densify at 0.5m intervals
+                let dx = b[0] - a[0]; let dy = b[1] - a[1];
+                let len = (dx * dx + dy * dy).sqrt();
+                if len >= 1.0 {
+                    let steps = (len / 0.5).floor() as usize;
+                    for s in 1..steps {
+                        let t = s as f64 / steps as f64;
+                        pts.push([a[0] + t * dx, a[1] + t * dy, a[2] + t * (b[2] - a[2])]);
+                    }
+                }
+            }
         }
 
         // Deduplicate XY to 1 mm grid
@@ -602,7 +617,7 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
             // Densify long line segments to constrain the mesh (approximate CDT)
             densify_segment(l.start.x, l.start.y, l.start.z,
                             l.end.x,   l.end.y,   l.end.z,
-                            2.0, &layer, &mut pts);
+                            0.5, &layer, &mut pts);
         }
     });
 
@@ -617,7 +632,7 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
                 pts.push((w[0], layer.clone()));
                 densify_segment(w[0][0], w[0][1], w[0][2],
                                 w[1][0], w[1][1], w[1][2],
-                                2.0, &layer, &mut pts);
+                                0.5, &layer, &mut pts);
             }
             if let Some(last) = verts.last() { pts.push((*last, layer)); }
         }
@@ -639,7 +654,7 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
             pts.push((w[0], layer.clone()));
             densify_segment(w[0][0], w[0][1], w[0][2],
                             w[1][0], w[1][1], w[1][2],
-                            2.0, &layer, &mut pts);
+                            0.5, &layer, &mut pts);
         }
         if let Some(last) = verts.last() { pts.push((*last, layer)); }
     });
