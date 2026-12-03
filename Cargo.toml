@@ -13,3 +13,8 @@ crate-type = ["cdylib"]
 ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio.git", rev = "41ff6a460bac250e7bef886fba6aa617a2783722", features = ["host"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# acadrust was moved from HakanSeven12/acadrust (now private) to hakanaktt/acadrust.
+# This patch redirects the transitive dependency so cargo can fetch it.
+[patch."https://github.com/HakanSeven12/acadrust.git"]
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "44f4cfc020b3488afd1e777379023c56e7059bbd" }
