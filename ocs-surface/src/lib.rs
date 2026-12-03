@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 static MANIFEST: PluginManifest = PluginManifest {
     id: "com.geocentroid.surface",
-    name: "Civil Surface",
+    name: "My Plugin",
     version: env!("CARGO_PKG_VERSION"),
     description: "TIN generation and contour extraction",
     api_version: ApiVersion::CURRENT,
@@ -39,42 +39,49 @@ struct SurfaceModule {
 impl SurfaceModule {
     fn new() -> Self {
         Self {
-            groups: vec![RibbonGroup {
-                title: "Civil Surface",
-                tools: vec![
-                    RibbonItem::LargeTool(ToolDef {
-                        id: "TIN_BUILD_BTN",
-                        label: "Build TIN",
-                        icon: IconKind::Glyph("▲"),
-                        event: ModuleEvent::Command("TIN_BUILD".to_string()),
-                    }),
-                    RibbonItem::LargeTool(ToolDef {
-                        id: "TIN_CONTOUR_BTN",
-                        label: "Contours",
-                        icon: IconKind::Glyph("〰"),
-                        event: ModuleEvent::Command("TIN_CONTOUR".to_string()),
-                    }),
-                    RibbonItem::LargeTool(ToolDef {
-                        id: "TIN_CLEAR_BTN",
-                        label: "Clear TIN",
-                        icon: IconKind::Glyph("✕"),
-                        event: ModuleEvent::Command("TIN_CLEAR".to_string()),
-                    }),
-                    RibbonItem::LargeTool(ToolDef {
-                        id: "TIN_LAYERS_BTN",
-                        label: "Scan Layers",
-                        icon: IconKind::Glyph("🔍"),
-                        event: ModuleEvent::Command("TIN_LAYERS".to_string()),
-                    }),
-                ],
-            }],
+            groups: vec![
+                RibbonGroup {
+                    title: "TIN",
+                    tools: vec![
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TIN_BUILD_BTN",
+                            label: "Build TIN",
+                            icon: IconKind::Glyph("▲"),
+                            event: ModuleEvent::Command("TIN_BUILD".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TIN_CLEAR_BTN",
+                            label: "Clear TIN",
+                            icon: IconKind::Glyph("✕"),
+                            event: ModuleEvent::Command("TIN_CLEAR".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TIN_LAYERS_BTN",
+                            label: "Scan Layers",
+                            icon: IconKind::Glyph("⊞"),
+                            event: ModuleEvent::Command("TIN_LAYERS".to_string()),
+                        }),
+                    ],
+                },
+                RibbonGroup {
+                    title: "Contour",
+                    tools: vec![
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TIN_CONTOUR_BTN",
+                            label: "Contours",
+                            icon: IconKind::Glyph("〰"),
+                            event: ModuleEvent::Command("TIN_CONTOUR".to_string()),
+                        }),
+                    ],
+                },
+            ],
         }
     }
 }
 
 impl CadModule for SurfaceModule {
     fn id(&self) -> &'static str { "SURFACE_MODULE" }
-    fn title(&self) -> &'static str { "Civil Surface" }
+    fn title(&self) -> &'static str { "My Plugin" }
     fn ribbon_groups(&self) -> &[RibbonGroup] { &self.groups }
 }
 
@@ -111,7 +118,7 @@ impl BuiltinPlugin for SurfacePlugin {
         let _ = host.run_command(CommandRequest::RunQuiet {
             line: "-LAYER;COLOR;7;TIN_CONTOUR_LABEL;;".to_string(),
         });
-        host.push_info("Civil Surface loaded — TIN_BUILD / TIN_CONTOUR / TIN_CLEAR");
+        host.push_info("My Plugin loaded — TIN_BUILD / TIN_CONTOUR / TIN_CLEAR");
     }
 
     fn on_notification(&mut self, _cmd_id: Option<u64>, _n: HostNotification) {}
@@ -619,6 +626,11 @@ impl InteractiveCommand for TinContourCommand {
                 label: "Label text height m".to_string(),
                 default: 0.3, min: Some(0.01), max: None, step: Some(0.1),
             })
+            .with_control(DialogControl::Checkbox {
+                id: "smooth".to_string(),
+                label: "Smooth contours (Chaikin × 3)".to_string(),
+                default: true,
+            })
             .submit_label("Generate Contours"))
     }
 
@@ -649,6 +661,10 @@ impl InteractiveCommand for TinContourCommand {
             Some(DialogValue::Number(v)) if *v > 0.0 => *v,
             _ => 0.3,
         };
+        let smooth = match values.get("smooth") {
+            Some(DialogValue::Bool(b)) => *b,
+            _ => true,
+        };
 
         let eps = 1e-9;
         let first_level = (self.z_min / minor).ceil() * minor;
@@ -670,8 +686,16 @@ impl InteractiveCommand for TinContourCommand {
 
             if !segs.is_empty() {
                 let chains = chain_segments(segs);
-                for chain in &chains {
-                    if chain.len() < 2 { continue; }
+                for raw_chain in &chains {
+                    if raw_chain.len() < 2 { continue; }
+                    let chain_owned;
+                    let chain: &Vec<[f64;2]> = if smooth {
+                        chain_owned = smooth_chain(raw_chain, 3);
+                        &chain_owned
+                    } else {
+                        chain_owned = raw_chain.clone();
+                        &chain_owned
+                    };
 
                     if is_major && label_every.is_some() {
                         let every = label_every.unwrap();
@@ -909,6 +933,46 @@ fn query_all(host: &mut dyn HostApi, type_name: &str, cb: &mut dyn FnMut(&Entity
             None => break,
         }
     }
+}
+
+/// Chaikin corner-cutting: each iteration doubles vertex count and smooths corners.
+/// Keeps start/end for open chains; closes loop for closed ones.
+fn smooth_chain(pts: &[[f64; 2]], iterations: usize) -> Vec<[f64; 2]> {
+    if pts.len() < 3 { return pts.to_vec(); }
+    let mut v = pts.to_vec();
+
+    for _ in 0..iterations {
+        let n = v.len();
+        let closed = n >= 2 && {
+            let (f, l) = (v[0], v[n-1]);
+            (f[0]-l[0]).hypot(f[1]-l[1]) < 1e-6
+        };
+
+        if closed {
+            let m = n - 1; // unique points (last == first removed)
+            let mut w: Vec<[f64;2]> = Vec::with_capacity(m * 2 + 1);
+            for i in 0..m {
+                let a = v[i]; let b = v[(i+1) % m];
+                w.push([a[0]*0.75+b[0]*0.25, a[1]*0.75+b[1]*0.25]);
+                w.push([a[0]*0.25+b[0]*0.75, a[1]*0.25+b[1]*0.75]);
+            }
+            let first = w[0];
+            w.push(first);
+            v = w;
+        } else {
+            let mut w: Vec<[f64;2]> = Vec::with_capacity((n-1)*2 + 2);
+            w.push(v[0]); // keep start endpoint
+            for i in 0..n-1 {
+                let a = v[i]; let b = v[i+1];
+                w.push([a[0]*0.75+b[0]*0.25, a[1]*0.75+b[1]*0.25]);
+                w.push([a[0]*0.25+b[0]*0.75, a[1]*0.25+b[1]*0.75]);
+            }
+            w.push(v[n-1]); // keep end endpoint
+            v = w;
+        }
+    }
+
+    v
 }
 
 /// Stitch a flat list of unordered contour segments into continuous polyline chains.
