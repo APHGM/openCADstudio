@@ -12,7 +12,9 @@ use ocs_plugin_api::host::document::{
     types::Vector3,
 };
 
-use delaunator::{triangulate, Point as DelPoint};
+
+use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
+use spade::handles::FixedVertexHandle;
 use std::collections::HashMap;
 
 // ── Manifest ──────────────────────────────────────────────────────────────────
@@ -206,11 +208,16 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
     let all_pts = collect_all_3d_points(host);
     host.push_info(&format!("TIN_BUILD: {} unique 3D vertices across all layers", all_pts.len()));
 
-    // ── Step 3: launch interactive command with dialog ────────────────────────
+    // ── Step 3: collect raw breakline segments (LINE/LWPOLYLINE/POLYLINE) ─────
+    let breaklines = collect_breaklines(host);
+    host.push_info(&format!("TIN_BUILD: {} breakline segments", breaklines.len()));
+
+    // ── Step 4: launch interactive command with dialog ────────────────────────
     let cmd = TinBuildCommand {
         poly_layers,
         polys_by_layer,
         all_pts,
+        breaklines,
     };
     host.start_interactive(Box::new(cmd));
 }
@@ -221,6 +228,7 @@ struct TinBuildCommand {
     poly_layers: Vec<String>,
     polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>>,
     all_pts: Vec<([f64; 3], String)>,
+    breaklines: Vec<Vec<[f64; 3]>>, // raw polyline segments for CDT constraints
 }
 
 impl InteractiveCommand for TinBuildCommand {
@@ -321,77 +329,97 @@ impl InteractiveCommand for TinBuildCommand {
             return CommandStep::Cancel;
         }
 
-        // ── Collect points ────────────────────────────────────────────────────
-        let exclude_layers: std::collections::HashSet<&str> = {
+        // ── CDT triangulation ─────────────────────────────────────────────────
+        type Cdt = ConstrainedDelaunayTriangulation<Point2<f64>>;
+        let mut cdt = Cdt::new();
+
+        // XY key (1mm grid) → (FixedVertexHandle, z)
+        let mut xy_map: HashMap<(i64, i64), (FixedVertexHandle, f64)> = HashMap::new();
+
+        let gk = |x: f64, y: f64| -> (i64, i64) {
+            ((x * 1000.0).round() as i64, (y * 1000.0).round() as i64)
+        };
+
+        // Helper: insert point into CDT, deduplicated by 1mm XY grid
+        let mut ins_pt = |cdt: &mut Cdt,
+                          map: &mut HashMap<(i64,i64),(FixedVertexHandle,f64)>,
+                          p: [f64; 3]| -> Option<FixedVertexHandle>
+        {
+            let k = gk(p[0], p[1]);
+            if let Some(&(h, _)) = map.get(&k) { return Some(h); }
+            match cdt.insert(Point2::new(p[0], p[1])) {
+                Ok(fh) => { map.insert(k, (fh, p[2])); Some(fh) }
+                Err(_) => None,
+            }
+        };
+
+        // Exclude boundary/void/TIN layers from survey points
+        let exclude_layers: std::collections::HashSet<String> = {
             let mut ex = std::collections::HashSet::new();
-            ex.insert("TIN"); ex.insert("TIN_CONTOUR");
-            if !entire_file { ex.insert(poly_layer.as_str()); }
-            if let Some(vl) = void_layer_opt.as_deref() { ex.insert(vl); }
+            ex.insert("TIN".to_string()); ex.insert("TIN_CONTOUR".to_string());
+            if !entire_file { ex.insert(poly_layer.clone()); }
+            if let Some(ref vl) = void_layer_opt { ex.insert(vl.clone()); }
             ex
         };
 
-        let mut pts: Vec<[f64; 3]> = self.all_pts.iter()
-            .filter(|(_, layer)| !exclude_layers.contains(layer.as_str()))
-            .filter(|(pt, _)| {
-                let p2 = [pt[0], pt[1]];
-                let in_boundary = entire_file
-                    || boundary_rings.iter().any(|r| point_in_ring(p2, r));
-                let in_void = void_rings.iter().any(|r| point_in_ring(p2, r));
-                in_boundary && !in_void
-            })
-            .map(|(pt, _)| *pt)
-            .collect();
-
-        // Add boundary / void ring vertices + densified edges as hard constraints
-        for ring in boundary_rings.iter().chain(void_rings.iter()) {
-            let n = ring.len();
-            for i in 0..n {
-                let a = ring[i];
-                let b = ring[(i + 1) % n];
-                pts.push(a);
-                // Inline densify at 0.5m intervals
-                let dx = b[0] - a[0]; let dy = b[1] - a[1];
-                let len = (dx * dx + dy * dy).sqrt();
-                if len >= 1.0 {
-                    let steps = (len / 0.5).floor() as usize;
-                    for s in 1..steps {
-                        let t = s as f64 / steps as f64;
-                        pts.push([a[0] + t * dx, a[1] + t * dy, a[2] + t * (b[2] - a[2])]);
-                    }
-                }
+        // Insert all survey points
+        for (pt, layer) in &self.all_pts {
+            if !exclude_layers.contains(layer) {
+                ins_pt(&mut cdt, &mut xy_map, *pt);
             }
         }
 
-        // Deduplicate XY to 1 mm grid
-        let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
-        pts.retain(|p| {
-            let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64);
-            seen.insert(key)
-        });
+        // Insert ring vertices + constrained edges
+        let insert_ring = |cdt: &mut Cdt,
+                           map: &mut HashMap<(i64,i64),(FixedVertexHandle,f64)>,
+                           ins: &mut dyn FnMut(&mut Cdt, &mut HashMap<(i64,i64),(FixedVertexHandle,f64)>, [f64;3]) -> Option<FixedVertexHandle>,
+                           ring: &[[f64;3]]| {
+            let n = ring.len();
+            if n < 3 { return; }
+            let mut handles: Vec<FixedVertexHandle> = Vec::with_capacity(n);
+            for &p in ring {
+                if let Some(h) = ins(cdt, map, p) { handles.push(h); }
+            }
+            let m = handles.len();
+            for i in 0..m {
+                let a = handles[i]; let b = handles[(i+1) % m];
+                if a != b { let _ = cdt.add_constraint(a, b); }
+            }
+        };
 
-        if pts.len() < 3 {
-            return CommandStep::Cancel;
+        for ring in &boundary_rings {
+            insert_ring(&mut cdt, &mut xy_map, &mut ins_pt, ring);
+        }
+        for ring in &void_rings {
+            insert_ring(&mut cdt, &mut xy_map, &mut ins_pt, ring);
         }
 
-        // ── Delaunay triangulation ────────────────────────────────────────────
-        let del_pts: Vec<DelPoint> = pts.iter()
-            .map(|p| DelPoint { x: p[0], y: p[1] })
-            .collect();
-        let result = triangulate(&del_pts);
-        if result.triangles.is_empty() {
-            return CommandStep::Cancel;
+        // Insert breakline segments + constrained edges
+        for bl in &self.breaklines {
+            if bl.len() < 2 { continue; }
+            let mut handles: Vec<FixedVertexHandle> = Vec::with_capacity(bl.len());
+            for &p in bl {
+                if let Some(h) = ins_pt(&mut cdt, &mut xy_map, p) { handles.push(h); }
+            }
+            for w in handles.windows(2) {
+                if w[0] != w[1] { let _ = cdt.add_constraint(w[0], w[1]); }
+            }
         }
 
-        // ── Build Face3D entities ─────────────────────────────────────────────
-        let mut tin_pts: Vec<[f64; 3]> = Vec::new(); // for LandXML export
+        // ── Build Face3D entities from CDT inner faces ────────────────────────
+        let mut tin_pts: Vec<[f64; 3]> = Vec::new();
         let mut tin_tris: Vec<[usize; 3]> = Vec::new();
         let mut faces: Vec<EntityType> = Vec::new();
 
-        for tri in result.triangles.chunks(3) {
-            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
-            let p0 = pts[i0];
-            let p1 = pts[i1];
-            let p2 = pts[i2];
+        for face in cdt.inner_faces() {
+            let verts = face.vertices();
+            let pps: Vec<_> = verts.iter().map(|v| {
+                let pos = v.position();
+                let k = gk(pos.x, pos.y);
+                let z = xy_map.get(&k).map(|&(_, z)| z).unwrap_or(0.0);
+                [pos.x, pos.y, z]
+            }).collect();
+            let (p0, p1, p2) = (pps[0], pps[1], pps[2]);
 
             // Filter: centroid must be inside boundary and outside void
             let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
@@ -415,13 +443,13 @@ impl InteractiveCommand for TinBuildCommand {
             tin_pts.push(p0); tin_pts.push(p1); tin_pts.push(p2);
             tin_tris.push([base, base + 1, base + 2]);
 
-            let mut face = Face3D::triangle(
+            let mut face_e = Face3D::triangle(
                 Vector3::new(p0[0], p0[1], p0[2]),
                 Vector3::new(p1[0], p1[1], p1[2]),
                 Vector3::new(p2[0], p2[1], p2[2]),
             );
-            face.common.layer = "TIN".to_string();
-            faces.push(EntityType::Face3D(face));
+            face_e.common.layer = "TIN".to_string();
+            faces.push(EntityType::Face3D(face_e));
         }
 
         // ── LandXML export ────────────────────────────────────────────────────
@@ -675,6 +703,43 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
         seen.insert(key)
     });
     pts
+}
+
+/// Collect raw breakline segments (LINE/LWPOLYLINE/POLYLINE) for CDT constraints.
+fn collect_breaklines(host: &mut dyn HostApi) -> Vec<Vec<[f64; 3]>> {
+    let mut blines: Vec<Vec<[f64; 3]>> = Vec::new();
+
+    query_all(host, "LINE", &mut |e| {
+        if let EntityType::Line(l) = e {
+            blines.push(vec![
+                [l.start.x, l.start.y, l.start.z],
+                [l.end.x,   l.end.y,   l.end.z],
+            ]);
+        }
+    });
+
+    query_all(host, "LWPOLYLINE", &mut |e| {
+        if let EntityType::LwPolyline(pl) = e {
+            let z = pl.elevation;
+            let pts: Vec<[f64; 3]> = pl.vertices.iter()
+                .map(|v| [v.location.x, v.location.y, z])
+                .collect();
+            if pts.len() >= 2 { blines.push(pts); }
+        }
+    });
+
+    query_all(host, "POLYLINE", &mut |e| {
+        let pts: Vec<[f64; 3]> = match e {
+            EntityType::Polyline(pl) =>
+                pl.vertices.iter().map(|v| [v.location.x, v.location.y, v.location.z]).collect(),
+            EntityType::Polyline3D(pl) =>
+                pl.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect(),
+            _ => return,
+        };
+        if pts.len() >= 2 { blines.push(pts); }
+    });
+
+    blines
 }
 
 /// Add intermediate points along a segment at `step` metre intervals.
