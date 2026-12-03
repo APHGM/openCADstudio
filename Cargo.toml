@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 crate-type = ["cdylib"]
 
 [dependencies]
-ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio.git", features = ["host"] }
+# Pinned to the same commit as the official example plugin (OCS v2026.48, API v37)
+ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio.git", rev = "41ff6a460bac250e7bef886fba6aa617a2783722", features = ["host"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
