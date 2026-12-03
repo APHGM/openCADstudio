@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use ocs_plugin_api::host::{BuiltinPlugin, Handle, HostApi, HostNotification, CommandRequest};
+use ocs_plugin_api::host::opencaddocument::Entity;
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
 
@@ -104,16 +105,9 @@ impl CadModule for PcClipModule {
 
 // ── Plugin ────────────────────────────────────────────────────────────────────
 
+#[derive(Default)]
 pub struct PcClipPlugin {
     state: Arc<Mutex<ClipState>>,
-}
-
-impl Default for PcClipPlugin {
-    fn default() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(ClipState::default())),
-        }
-    }
 }
 
 impl BuiltinPlugin for PcClipPlugin {
@@ -214,7 +208,7 @@ impl PcClipPlugin {
         ));
         let outcome = host.run_command(CommandRequest::Run {
             line: "RECTANG".to_string(),
-        });
+        }).unwrap_or_default();
 
         // If the command was cancelled or produced no entities, bail out.
         if outcome.added <= 0 {
@@ -233,7 +227,7 @@ impl PcClipPlugin {
         };
 
         let handle = match page.entities.first() {
-            Some(e) => e.handle(),
+            Some(e) => e.handle().into(),
             None => {
                 host.push_error("PC_CLIP: could not locate the drawn boundary entity.");
                 return;
@@ -344,7 +338,7 @@ impl PcClipPlugin {
         let outcome = host.run_command(CommandRequest::Entity {
             handle,
             point: [0.0, 0.0, 0.0],
-        });
+        }).unwrap_or_default();
         if outcome.entities > 0 {
             let _ = host.run_command(CommandRequest::RunQuiet {
                 line: "ERASE;P;;".to_string(),
