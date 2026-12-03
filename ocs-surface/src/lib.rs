@@ -122,11 +122,12 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
     let mut poly_layer_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>> = HashMap::new();
 
-    // Collect LWPOLYLINEs grouped by layer (closed → potential boundaries)
+    // Collect closed polyline rings grouped by layer (potential boundaries).
+    // Handles LWPOLYLINE (2D + elevation), POLYLINE (Vertex3D), POLYLINE3D.
+
     query_all(host, "LWPOLYLINE", &mut |e| {
         if let EntityType::LwPolyline(pl) = e {
             let layer = pl.common.layer.clone();
-            // Skip TIN output layers
             if layer == "TIN" || layer == "TIN_CONTOUR" { return; }
             poly_layer_set.insert(layer.clone());
             if pl.vertices.len() >= 3 {
@@ -137,6 +138,28 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
                 polys_by_layer.entry(layer).or_default().push(ring);
             }
         }
+    });
+
+    // Both Polyline and Polyline3D use type string "POLYLINE" in OCS queries
+    query_all(host, "POLYLINE", &mut |e| {
+        let (layer, ring): (String, Vec<[f64; 3]>) = match e {
+            EntityType::Polyline(pl) if pl.vertices.len() >= 3 => {
+                let ring = pl.vertices.iter()
+                    .map(|v| [v.location.x, v.location.y, v.location.z])
+                    .collect();
+                (pl.common.layer.clone(), ring)
+            }
+            EntityType::Polyline3D(pl) if pl.vertices.len() >= 3 => {
+                let ring = pl.vertices.iter()
+                    .map(|v| [v.position.x, v.position.y, v.position.z])
+                    .collect();
+                (pl.common.layer.clone(), ring)
+            }
+            _ => return,
+        };
+        if layer == "TIN" || layer == "TIN_CONTOUR" { return; }
+        poly_layer_set.insert(layer.clone());
+        polys_by_layer.entry(layer).or_default().push(ring);
     });
 
     let mut poly_layers: Vec<String> = poly_layer_set.into_iter().collect();
@@ -501,6 +524,24 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
             for v in &pl.vertices {
                 pts.push(([v.location.x, v.location.y, z], layer.clone()));
             }
+        }
+    });
+
+    query_all(host, "POLYLINE", &mut |e| {
+        match e {
+            EntityType::Polyline(pl) => {
+                let layer = pl.common.layer.clone();
+                for v in &pl.vertices {
+                    pts.push(([v.location.x, v.location.y, v.location.z], layer.clone()));
+                }
+            }
+            EntityType::Polyline3D(pl) => {
+                let layer = pl.common.layer.clone();
+                for v in &pl.vertices {
+                    pts.push(([v.position.x, v.position.y, v.position.z], layer.clone()));
+                }
+            }
+            _ => {}
         }
     });
 
