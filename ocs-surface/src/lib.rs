@@ -8,7 +8,7 @@ use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogVal
 
 use ocs_plugin_api::host::document::{
     EntityType,
-    entities::{Face3D, LwPolyline, LwVertex},
+    entities::{Face3D, LwPolyline, LwVertex, Text, TextHorizontalAlignment, TextVerticalAlignment},
     types::Vector3,
 };
 
@@ -94,10 +94,22 @@ impl BuiltinPlugin for SurfacePlugin {
             line: "-LAYER;COLOR;3;TIN;;".to_string(),
         });
         let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;TIN_CONTOUR;;".to_string(),
+            line: "-LAYER;NEW;TIN_CONTOUR_MINOR;;".to_string(),
         });
         let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;2;TIN_CONTOUR;;".to_string(),
+            line: "-LAYER;COLOR;8;TIN_CONTOUR_MINOR;;".to_string(),
+        });
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: "-LAYER;NEW;TIN_CONTOUR_MAJOR;;".to_string(),
+        });
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: "-LAYER;COLOR;2;TIN_CONTOUR_MAJOR;;".to_string(),
+        });
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: "-LAYER;NEW;TIN_CONTOUR_LABEL;;".to_string(),
+        });
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: "-LAYER;COLOR;7;TIN_CONTOUR_LABEL;;".to_string(),
         });
         host.push_info("Civil Surface loaded — TIN_BUILD / TIN_CONTOUR / TIN_CLEAR");
     }
@@ -536,87 +548,135 @@ fn cmd_tin_layers(host: &mut dyn HostApi) {
 // ── TIN_CONTOUR ───────────────────────────────────────────────────────────────
 
 fn cmd_tin_contour(host: &mut dyn HostApi) {
-    let page = match host.query_entities(r#"{"type":"3DFACE","layer":"TIN","limit":50000}"#) {
-        Ok(p) => p,
-        Err(e) => {
-            host.push_error(&format!("TIN_CONTOUR: query failed — {e}"));
-            return;
-        }
-    };
+    let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
+    let mut z_min = f64::MAX;
+    let mut z_max = f64::MIN;
 
-    if page.entities.is_empty() {
+    let mut off = 0u64;
+    loop {
+        let q = format!(r#"{{"type":"3DFACE","layer":"TIN","limit":5000,"offset":{off}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            if let EntityType::Face3D(f) = e {
+                let v0 = [f.first_corner.x,  f.first_corner.y,  f.first_corner.z];
+                let v1 = [f.second_corner.x, f.second_corner.y, f.second_corner.z];
+                let v2 = [f.third_corner.x,  f.third_corner.y,  f.third_corner.z];
+                for v in [v0, v1, v2] { z_min = z_min.min(v[2]); z_max = z_max.max(v[2]); }
+                tris.push([v0, v1, v2]);
+            }
+        }
+        match page.next_offset { Some(n) => off = n, None => break }
+    }
+
+    if tris.is_empty() {
         host.push_error("TIN_CONTOUR: no 3DFACE entities on TIN layer. Run TIN_BUILD first.");
         return;
     }
 
-    let mut tris: Vec<[[f64; 3]; 3]> = Vec::with_capacity(page.entities.len());
-    let mut z_min = f64::MAX;
-    let mut z_max = f64::MIN;
+    host.push_info(&format!("TIN_CONTOUR: {} triangles, Z {z_min:.3}–{z_max:.3}", tris.len()));
+    host.start_interactive(Box::new(TinContourCommand { tris, z_min, z_max }));
+}
 
-    for e in &page.entities {
-        if let EntityType::Face3D(f) = e {
-            let v0 = [f.first_corner.x,  f.first_corner.y,  f.first_corner.z];
-            let v1 = [f.second_corner.x, f.second_corner.y, f.second_corner.z];
-            let v2 = [f.third_corner.x,  f.third_corner.y,  f.third_corner.z];
-            for v in [v0, v1, v2] {
-                z_min = z_min.min(v[2]);
-                z_max = z_max.max(v[2]);
+struct TinContourCommand {
+    tris: Vec<[[f64; 3]; 3]>,
+    z_min: f64,
+    z_max: f64,
+}
+
+impl InteractiveCommand for TinContourCommand {
+    fn prompt(&self) -> String { "Set contour options in dialog".to_string() }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
+
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        Some(DialogDef::new("Generate Contours")
+            .with_control(DialogControl::Number {
+                id: "minor_interval".to_string(),
+                label: format!("Minor contour interval m  (Z range {:.2}–{:.2})", self.z_min, self.z_max),
+                default: 0.25, min: Some(0.001), max: None, step: Some(0.25),
+            })
+            .with_control(DialogControl::Number {
+                id: "major_interval".to_string(),
+                label: "Major contour interval m".to_string(),
+                default: 1.0, min: Some(0.001), max: None, step: Some(0.5),
+            })
+            .with_control(DialogControl::Number {
+                id: "label_every".to_string(),
+                label: "Label every m along major contours (0 = none)".to_string(),
+                default: 10.0, min: Some(0.0), max: None, step: Some(5.0),
+            })
+            .with_control(DialogControl::Number {
+                id: "text_height".to_string(),
+                label: "Label text height m".to_string(),
+                default: 0.3, min: Some(0.01), max: None, step: Some(0.1),
+            })
+            .submit_label("Generate Contours"))
+    }
+
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        let values = match response {
+            DialogResponse::Cancelled => return CommandStep::Cancel,
+            DialogResponse::Submitted(v) => v,
+        };
+
+        let minor = match values.get("minor_interval") {
+            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
+            _ => 0.25,
+        };
+        let major = match values.get("major_interval") {
+            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
+            _ => 1.0,
+        };
+        let label_every = match values.get("label_every") {
+            Some(DialogValue::Number(v)) if *v > 0.0 => Some(*v),
+            _ => None,
+        };
+        let text_height = match values.get("text_height") {
+            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
+            _ => 0.3,
+        };
+
+        let eps = 1e-9;
+        let first_level = (self.z_min / minor).ceil() * minor;
+        let last_level  = (self.z_max / minor).floor() * minor;
+        if first_level > last_level + eps { return CommandStep::Cancel; }
+
+        let mut entities: Vec<EntityType> = Vec::new();
+        let mut level = first_level;
+        while level <= last_level + eps {
+            // A level is "major" if it's an integer multiple of `major`
+            let is_major = ((level / major).round() * major - level).abs() < minor * 0.01;
+            let layer = if is_major { "TIN_CONTOUR_MAJOR" } else { "TIN_CONTOUR_MINOR" };
+
+            let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+            for tri in &self.tris {
+                if let Some((a, b)) = slice_triangle(tri, level) { segs.push((a, b)); }
             }
-            tris.push([v0, v1, v2]);
-        }
-    }
 
-    if tris.is_empty() {
-        host.push_error("TIN_CONTOUR: no valid 3DFACE entities found.");
-        return;
-    }
+            if !segs.is_empty() {
+                let chains = chain_segments(segs);
+                for chain in &chains {
+                    if chain.len() < 2 { continue; }
+                    let mut pl = LwPolyline::new();
+                    pl.common.layer = layer.to_string();
+                    pl.elevation = level;
+                    pl.vertices = chain.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
+                    entities.push(EntityType::LwPolyline(pl));
 
-    let interval = 1.0_f64;
-    let first_level = (z_min / interval).ceil() * interval;
-    let last_level  = (z_max / interval).floor() * interval;
-
-    if first_level > last_level {
-        host.push_error(&format!(
-            "TIN_CONTOUR: Z range {z_min:.2}–{z_max:.2} too flat for {interval}m interval."
-        ));
-        return;
-    }
-
-    let n_levels = ((last_level - first_level) / interval).round() as usize + 1;
-    host.push_info(&format!(
-        "TIN_CONTOUR: {} triangles, Z {:.2}–{:.2}, {} contours at {}m interval…",
-        tris.len(), z_min, z_max, n_levels, interval
-    ));
-
-    host.begin_undo_group("TIN_CONTOUR");
-    let _ = host.run_command(CommandRequest::RunQuiet {
-        line: "-LAYER;SET;TIN_CONTOUR;;".to_string(),
-    });
-
-    let mut segs_written = 0usize;
-    let mut level = first_level;
-    while level <= last_level + 1e-9 {
-        for tri in &tris {
-            if let Some((a, b)) = slice_triangle(tri, level) {
-                let mut pl = LwPolyline::new();
-                pl.common.layer = "TIN_CONTOUR".to_string();
-                pl.elevation = level;
-                pl.vertices = vec![
-                    LwVertex::from_coords(a[0], a[1]),
-                    LwVertex::from_coords(b[0], b[1]),
-                ];
-                host.add_entity(EntityType::LwPolyline(pl));
-                segs_written += 1;
+                    if is_major {
+                        if let Some(every) = label_every {
+                            for txt in place_contour_labels(chain, level, every, text_height) {
+                                entities.push(EntityType::Text(txt));
+                            }
+                        }
+                    }
+                }
             }
-        }
-        level += interval;
-    }
 
-    host.end_undo_group();
-    host.push_info(&format!(
-        "✓ TIN_CONTOUR: {} segments on layer TIN_CONTOUR ({} levels)",
-        segs_written, n_levels
-    ));
+            level += minor;
+        }
+
+        if entities.is_empty() { CommandStep::Cancel } else { CommandStep::CommitManyAndEnd(entities) }
+    }
 }
 
 // ── TIN_CLEAR ─────────────────────────────────────────────────────────────────
@@ -814,6 +874,124 @@ fn query_all(host: &mut dyn HostApi, type_name: &str, cb: &mut dyn FnMut(&Entity
             None => break,
         }
     }
+}
+
+/// Stitch a flat list of unordered contour segments into continuous polyline chains.
+fn chain_segments(segs: Vec<([f64; 2], [f64; 2])>) -> Vec<Vec<[f64; 2]>> {
+    type Key = (i64, i64);
+    let qk = |p: [f64; 2]| -> Key {
+        ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64)
+    };
+
+    let n = segs.len();
+    let mut adj: HashMap<Key, Vec<usize>> = HashMap::new();
+    for (i, (a, b)) in segs.iter().enumerate() {
+        adj.entry(qk(*a)).or_default().push(i);
+        adj.entry(qk(*b)).or_default().push(i);
+    }
+
+    let mut used = vec![false; n];
+    let mut chains: Vec<Vec<[f64; 2]>> = Vec::new();
+
+    loop {
+        // Prefer starting from an open end (degree-1 endpoint)
+        let start = (0..n)
+            .find(|&i| {
+                if used[i] { return false; }
+                let (a, b) = segs[i];
+                let da = adj[&qk(a)].iter().filter(|&&j| !used[j]).count();
+                let db = adj[&qk(b)].iter().filter(|&&j| !used[j]).count();
+                da == 1 || db == 1
+            })
+            .or_else(|| (0..n).find(|&i| !used[i]));
+
+        let start = match start { Some(s) => s, None => break };
+        used[start] = true;
+
+        let (sa, sb) = segs[start];
+        // After marking used[start]=true, degree-0 endpoint is the free end
+        let da = adj[&qk(sa)].iter().filter(|&&j| !used[j]).count();
+        let db = adj[&qk(sb)].iter().filter(|&&j| !used[j]).count();
+        let (head, mut tail) = if da == 0 && db > 0 {
+            (sa, sb)
+        } else if db == 0 && da > 0 {
+            (sb, sa)
+        } else {
+            (sa, sb) // isolated segment or closed loop — either direction is fine
+        };
+
+        let head_key = qk(head);
+        let mut chain = vec![head, tail];
+
+        loop {
+            let key = qk(tail);
+            let next_j = adj.get(&key)
+                .and_then(|v| v.iter().find(|&&j| !used[j]))
+                .copied();
+            match next_j {
+                None => break,
+                Some(j) => {
+                    used[j] = true;
+                    let (ja, jb) = segs[j];
+                    let next_pt = if qk(ja) == key { jb } else { ja };
+                    if qk(next_pt) == head_key {
+                        chain.push(head); // close the loop
+                        break;
+                    }
+                    chain.push(next_pt);
+                    tail = next_pt;
+                }
+            }
+        }
+
+        if chain.len() >= 2 { chains.push(chain); }
+    }
+
+    chains
+}
+
+/// Place elevation TEXT labels every `every` metres along a contour chain.
+fn place_contour_labels(chain: &[[f64; 2]], z: f64, every: f64, height: f64) -> Vec<Text> {
+    let mut labels: Vec<Text> = Vec::new();
+    let label = format!("{:.2}", z);
+    let mut next = every / 2.0;
+    let mut acc = 0.0;
+
+    for w in chain.windows(2) {
+        let (ax, ay) = (w[0][0], w[0][1]);
+        let (bx, by) = (w[1][0], w[1][1]);
+        let dx = bx - ax;
+        let dy = by - ay;
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len < 1e-9 { continue; }
+
+        while next < acc + seg_len {
+            let t = (next - acc) / seg_len;
+            let lx = ax + t * dx;
+            let ly = ay + t * dy;
+
+            // Keep text readable — flip if angle points left/down
+            let mut angle = dy.atan2(dx);
+            if angle > std::f64::consts::FRAC_PI_2 || angle < -std::f64::consts::FRAC_PI_2 {
+                angle += std::f64::consts::PI;
+            }
+
+            let mut txt = Text::with_value(label.clone(), Vector3::new(lx, ly, z));
+            txt.height = height;
+            txt.rotation = angle;
+            txt.horizontal_alignment = TextHorizontalAlignment::Center;
+            txt.vertical_alignment = TextVerticalAlignment::Middle;
+            txt.alignment_point = Some(Vector3::new(lx, ly, z));
+            txt.common.layer = "TIN_CONTOUR_LABEL".to_string();
+            labels.push(txt);
+
+            next += every;
+        }
+
+        acc += seg_len;
+    }
+
+    labels
 }
 
 /// Ray-casting point-in-polygon test. `ring` is a list of [x,y,z] vertices.
