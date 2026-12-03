@@ -258,8 +258,8 @@ impl InteractiveCommand for TinBuildCommand {
                 })
                 .with_control(DialogControl::Number {
                     id: "max_edge".to_string(),
-                    label: "Max Edge Length (0 = unlimited)".to_string(),
-                    default: 0.0,
+                    label: "Max Edge Length m (0 = unlimited)".to_string(),
+                    default: 5.0,
                     min: Some(0.0),
                     max: None,
                     step: Some(1.0),
@@ -560,6 +560,8 @@ fn cmd_tin_clear(host: &mut dyn HostApi) {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Collect all 3D vertices from the document, returning (xyz, layer_name).
+/// LINE endpoints are always included (no Z filter) since survey breaklines
+/// may carry real Z values that differ from zero.
 fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
     let mut pts: Vec<([f64; 3], String)> = Vec::new();
 
@@ -569,15 +571,17 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
         }
     });
 
+    // Include ALL LINE endpoints — survey breaklines carry Z data even when
+    // the DXF looks flat in plan view (Z can legitimately be 0 on flat sites).
     query_all(host, "LINE", &mut |e| {
         if let EntityType::Line(l) = e {
-            let has_z = l.start.z.abs() > 1e-6 || l.end.z.abs() > 1e-6
-                || (l.start.z - l.end.z).abs() > 1e-6;
-            if has_z {
-                let layer = l.common.layer.clone();
-                pts.push(([l.start.x, l.start.y, l.start.z], layer.clone()));
-                pts.push(([l.end.x,   l.end.y,   l.end.z],   layer));
-            }
+            let layer = l.common.layer.clone();
+            pts.push(([l.start.x, l.start.y, l.start.z], layer.clone()));
+            pts.push(([l.end.x,   l.end.y,   l.end.z],   layer.clone()));
+            // Densify long line segments to constrain the mesh (approximate CDT)
+            densify_segment(l.start.x, l.start.y, l.start.z,
+                            l.end.x,   l.end.y,   l.end.z,
+                            2.0, &layer, &mut pts);
         }
     });
 
@@ -585,28 +589,38 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
         if let EntityType::LwPolyline(pl) = e {
             let z = pl.elevation;
             let layer = pl.common.layer.clone();
-            for v in &pl.vertices {
-                pts.push(([v.location.x, v.location.y, z], layer.clone()));
+            let verts: Vec<_> = pl.vertices.iter()
+                .map(|v| [v.location.x, v.location.y, z])
+                .collect();
+            for w in verts.windows(2) {
+                pts.push((w[0], layer.clone()));
+                densify_segment(w[0][0], w[0][1], w[0][2],
+                                w[1][0], w[1][1], w[1][2],
+                                2.0, &layer, &mut pts);
             }
+            if let Some(last) = verts.last() { pts.push((*last, layer)); }
         }
     });
 
     query_all(host, "POLYLINE", &mut |e| {
-        match e {
-            EntityType::Polyline(pl) => {
-                let layer = pl.common.layer.clone();
-                for v in &pl.vertices {
-                    pts.push(([v.location.x, v.location.y, v.location.z], layer.clone()));
-                }
-            }
-            EntityType::Polyline3D(pl) => {
-                let layer = pl.common.layer.clone();
-                for v in &pl.vertices {
-                    pts.push(([v.position.x, v.position.y, v.position.z], layer.clone()));
-                }
-            }
-            _ => {}
+        let (layer, verts): (String, Vec<[f64; 3]>) = match e {
+            EntityType::Polyline(pl) => (
+                pl.common.layer.clone(),
+                pl.vertices.iter().map(|v| [v.location.x, v.location.y, v.location.z]).collect(),
+            ),
+            EntityType::Polyline3D(pl) => (
+                pl.common.layer.clone(),
+                pl.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect(),
+            ),
+            _ => return,
+        };
+        for w in verts.windows(2) {
+            pts.push((w[0], layer.clone()));
+            densify_segment(w[0][0], w[0][1], w[0][2],
+                            w[1][0], w[1][1], w[1][2],
+                            2.0, &layer, &mut pts);
         }
+        if let Some(last) = verts.last() { pts.push((*last, layer)); }
     });
 
     query_all(host, "3DFACE", &mut |e| {
@@ -625,6 +639,23 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
         seen.insert(key)
     });
     pts
+}
+
+/// Add intermediate points along a segment at `step` metre intervals.
+fn densify_segment(x0: f64, y0: f64, z0: f64,
+                   x1: f64, y1: f64, z1: f64,
+                   step: f64,
+                   layer: &str,
+                   pts: &mut Vec<([f64; 3], String)>) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < step * 2.0 { return; }
+    let n = (len / step).floor() as usize;
+    for i in 1..n {
+        let t = i as f64 / n as f64;
+        pts.push(([x0 + t * dx, y0 + t * dy, z0 + t * (z1 - z0)], layer.to_string()));
+    }
 }
 
 /// Paginate through all entities of `type_name`.
