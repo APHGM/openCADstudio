@@ -393,13 +393,10 @@ impl InteractiveCommand for TinBuildCommand {
                     max: None,
                     step: Some(1.0),
                 })
-                .with_control(DialogControl::FilePicker {
+                .with_control(DialogControl::Text {
                     id: "landxml_path".to_string(),
-                    label: "Export LandXML (Civil 3D)".to_string(),
-                    default_path: String::new(),
-                    filter_name: "LandXML".to_string(),
-                    extensions: vec!["xml".to_string()],
-                    save: true,
+                    label: "Export LandXML path (leave blank to skip)".to_string(),
+                    default: String::new(),
                 })
                 .submit_label("Build TIN"),
         )
@@ -430,7 +427,7 @@ impl InteractiveCommand for TinBuildCommand {
         };
 
         let landxml_path: Option<String> = match values.get("landxml_path") {
-            Some(DialogValue::FilePath(p)) if !p.is_empty() => Some(p.clone()),
+            Some(DialogValue::Text(p)) if !p.trim().is_empty() => Some(p.trim().to_string()),
             _ => None,
         };
 
@@ -1665,13 +1662,14 @@ impl InteractiveCommand for PcLoadCommand {
 
     fn modal_dialog(&self) -> Option<DialogDef> {
         Some(DialogDef::new("Load Point Cloud Tiles")
-            .with_control(DialogControl::FilePicker {
+            .with_control(DialogControl::InfoText {
+                text: "Paste the full path to the folder containing your .las / .laz tiles.".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::Text {
                 id: "folder".to_string(),
-                label: "Pick any .las/.laz file from the tile folder (all tiles in that folder load)".to_string(),
-                default_path: String::new(),
-                filter_name: "LAS/LAZ point cloud".to_string(),
-                extensions: vec!["las".to_string(), "laz".to_string()],
-                save: false,
+                label: "Tile folder path".to_string(),
+                default: String::new(),
             })
             .with_control(DialogControl::Number {
                 id: "cell_m".to_string(),
@@ -1711,15 +1709,10 @@ impl InteractiveCommand for PcLoadCommand {
             _ => return CommandStep::Cancel,
         };
 
-        // User picks any file from the tile folder; we load the whole folder
-        let tile_path = match values.get("folder") {
-            Some(DialogValue::FilePath(p)) if !p.is_empty() => p.clone(),
+        let folder = match values.get("folder") {
+            Some(DialogValue::Text(p)) if !p.trim().is_empty() => p.trim().to_string(),
             _ => return CommandStep::Cancel,
         };
-        let folder = std::path::Path::new(&tile_path)
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or(tile_path);
 
         let cell_m = match values.get("cell_m") {
             Some(DialogValue::Number(v)) if *v > 0.0 => *v,
