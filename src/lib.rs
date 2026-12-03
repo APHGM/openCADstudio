@@ -1,7 +1,6 @@
 use std::sync::{Arc, Mutex};
 
 use ocs_plugin_api::host::{BuiltinPlugin, Handle, HostApi, HostNotification, CommandRequest};
-use ocs_plugin_api::host::opencaddocument::Entity;
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
 
@@ -31,12 +30,8 @@ struct ClipEntry {
 
 #[derive(Default)]
 struct ClipState {
-    /// Stack of progressive clips; last = innermost/current.
     stack: Vec<ClipEntry>,
-    /// True while waiting for the user to finish drawing the RECTANG.
     waiting_for_rectang: bool,
-    /// Count of how many entities existed before we started the current RECTANG.
-    entity_count_before: u64,
 }
 
 impl ClipState {
@@ -227,7 +222,7 @@ impl PcClipPlugin {
         };
 
         let handle = match page.entities.first() {
-            Some(e) => e.handle().into(),
+            Some(e) => e.common().handle,
             None => {
                 host.push_error("PC_CLIP: could not locate the drawn boundary entity.");
                 return;
@@ -347,4 +342,4 @@ impl PcClipPlugin {
     }
 }
 
-ocs_plugin_api::export_plugin!(PcClipPlugin);
+ocs_plugin_api::export_plugin!(PcClipPlugin::default());
