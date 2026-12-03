@@ -58,6 +58,12 @@ impl SurfaceModule {
                         icon: IconKind::Glyph("✕"),
                         event: ModuleEvent::Command("TIN_CLEAR".to_string()),
                     }),
+                    RibbonItem::LargeTool(ToolDef {
+                        id: "TIN_LAYERS_BTN",
+                        label: "Scan Layers",
+                        icon: IconKind::Glyph("🔍"),
+                        event: ModuleEvent::Command("TIN_LAYERS".to_string()),
+                    }),
                 ],
             }],
         }
@@ -101,6 +107,7 @@ impl BuiltinPlugin for SurfacePlugin {
             "TIN_BUILD"   => { cmd_tin_build(host);   true }
             "TIN_CONTOUR" => { cmd_tin_contour(host); true }
             "TIN_CLEAR"   => { cmd_tin_clear(host);   true }
+            "TIN_LAYERS"  => { cmd_tin_layers(host);  true }
             _ => false,
         }
     }
@@ -118,57 +125,73 @@ ocs_plugin_api::export_plugin!(SurfacePlugin);
 //      Delaunay-triangulate, write 3DFACEs on layer TIN.
 
 fn cmd_tin_build(host: &mut dyn HostApi) {
-    // ── Step 1: scan for polygon-capable layers ──────────────────────────────
+    // ── Step 1: scan ALL entities to find polygon layers ─────────────────────
+    // Query without a type filter — catches LWPOLYLINE, POLYLINE, POLYLINE3D
+    // regardless of how OCS names them internally after import.
     let mut poly_layer_set: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>> = HashMap::new();
+    let mut type_counts: HashMap<String, usize> = HashMap::new();
 
-    // Collect closed polyline rings grouped by layer (potential boundaries).
-    // Handles LWPOLYLINE (2D + elevation), POLYLINE (Vertex3D), POLYLINE3D.
+    {
+        let mut off = 0u64;
+        loop {
+            let q = format!(r#"{{"limit":2000,"offset":{off}}}"#);
+            let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+            for e in &page.entities {
+                let tname = match e {
+                    EntityType::Point(_)      => "POINT",
+                    EntityType::Line(_)       => "LINE",
+                    EntityType::LwPolyline(_) => "LWPOLYLINE",
+                    EntityType::Polyline(_)   => "POLYLINE",
+                    EntityType::Polyline3D(_) => "POLYLINE3D",
+                    EntityType::Face3D(_)     => "3DFACE",
+                    _                         => "OTHER",
+                };
+                *type_counts.entry(tname.to_string()).or_default() += 1;
 
-    query_all(host, "LWPOLYLINE", &mut |e| {
-        if let EntityType::LwPolyline(pl) = e {
-            let layer = pl.common.layer.clone();
-            if layer == "TIN" || layer == "TIN_CONTOUR" { return; }
-            poly_layer_set.insert(layer.clone());
-            if pl.vertices.len() >= 3 {
-                let z = pl.elevation;
-                let ring: Vec<[f64; 3]> = pl.vertices.iter()
-                    .map(|v| [v.location.x, v.location.y, z])
-                    .collect();
-                polys_by_layer.entry(layer).or_default().push(ring);
+                let (layer_opt, ring_opt): (Option<String>, Option<Vec<[f64;3]>>) = match e {
+                    EntityType::LwPolyline(pl) if pl.vertices.len() >= 3 => {
+                        let z = pl.elevation;
+                        let ring = pl.vertices.iter()
+                            .map(|v| [v.location.x, v.location.y, z]).collect();
+                        (Some(pl.common.layer.clone()), Some(ring))
+                    }
+                    EntityType::Polyline(pl) if pl.vertices.len() >= 3 => {
+                        let ring = pl.vertices.iter()
+                            .map(|v| [v.location.x, v.location.y, v.location.z]).collect();
+                        (Some(pl.common.layer.clone()), Some(ring))
+                    }
+                    EntityType::Polyline3D(pl) if pl.vertices.len() >= 3 => {
+                        let ring = pl.vertices.iter()
+                            .map(|v| [v.position.x, v.position.y, v.position.z]).collect();
+                        (Some(pl.common.layer.clone()), Some(ring))
+                    }
+                    _ => (None, None),
+                };
+                if let (Some(layer), Some(ring)) = (layer_opt, ring_opt) {
+                    if layer != "TIN" && layer != "TIN_CONTOUR" {
+                        poly_layer_set.insert(layer.clone());
+                        polys_by_layer.entry(layer).or_default().push(ring);
+                    }
+                }
             }
+            match page.next_offset { Some(n) => off = n, None => break }
         }
-    });
+    }
 
-    // Both Polyline and Polyline3D use type string "POLYLINE" in OCS queries
-    query_all(host, "POLYLINE", &mut |e| {
-        let (layer, ring): (String, Vec<[f64; 3]>) = match e {
-            EntityType::Polyline(pl) if pl.vertices.len() >= 3 => {
-                let ring = pl.vertices.iter()
-                    .map(|v| [v.location.x, v.location.y, v.location.z])
-                    .collect();
-                (pl.common.layer.clone(), ring)
-            }
-            EntityType::Polyline3D(pl) if pl.vertices.len() >= 3 => {
-                let ring = pl.vertices.iter()
-                    .map(|v| [v.position.x, v.position.y, v.position.z])
-                    .collect();
-                (pl.common.layer.clone(), ring)
-            }
-            _ => return,
-        };
-        if layer == "TIN" || layer == "TIN_CONTOUR" { return; }
-        poly_layer_set.insert(layer.clone());
-        polys_by_layer.entry(layer).or_default().push(ring);
-    });
+    // Report entity type counts to help debug
+    let mut type_summary: Vec<String> = type_counts.iter()
+        .map(|(k, v)| format!("{k}:{v}")).collect();
+    type_summary.sort();
+    host.push_info(&format!("TIN_BUILD entity scan: {}", type_summary.join(", ")));
 
     let mut poly_layers: Vec<String> = poly_layer_set.into_iter().collect();
     poly_layers.sort();
 
     if poly_layers.is_empty() {
         host.push_error(
-            "TIN_BUILD: no LWPOLYLINE entities found. \
-             The document needs at least one closed polyline to define the boundary.",
+            "TIN_BUILD: no polyline entities found. \
+             The document needs LWPOLYLINE or POLYLINE entities to define the TIN boundary.",
         );
         return;
     }
@@ -375,6 +398,47 @@ impl InteractiveCommand for TinBuildCommand {
         } else {
             CommandStep::CommitManyAndEnd(faces)
         }
+    }
+}
+
+// ── TIN_LAYERS ────────────────────────────────────────────────────────────────
+// Diagnostic: scan all entities and report entity types + layers found.
+
+fn cmd_tin_layers(host: &mut dyn HostApi) {
+    let mut type_counts: HashMap<String, usize> = HashMap::new();
+    let mut layer_counts: HashMap<String, usize> = HashMap::new();
+
+    let mut off = 0u64;
+    loop {
+        let q = format!(r#"{{"limit":2000,"offset":{off}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            let (tname, layer) = match e {
+                EntityType::Point(p)      => ("POINT",     p.common.layer.clone()),
+                EntityType::Line(l)       => ("LINE",      l.common.layer.clone()),
+                EntityType::LwPolyline(p) => ("LWPOLYLINE",p.common.layer.clone()),
+                EntityType::Polyline(p)   => ("POLYLINE",  p.common.layer.clone()),
+                EntityType::Polyline3D(p) => ("POLYLINE3D",p.common.layer.clone()),
+                EntityType::Face3D(f)     => ("3DFACE",    f.common.layer.clone()),
+                _                         => ("OTHER",     "?".to_string()),
+            };
+            *type_counts.entry(tname.to_string()).or_default() += 1;
+            *layer_counts.entry(layer).or_default() += 1;
+        }
+        match page.next_offset { Some(n) => off = n, None => break }
+    }
+
+    host.push_info("── TIN_LAYERS scan ──────────────────────");
+    let mut types: Vec<_> = type_counts.iter().collect();
+    types.sort();
+    for (t, n) in &types {
+        host.push_info(&format!("  {t}: {n}"));
+    }
+    host.push_info("── Layers ──────────────────────────────");
+    let mut layers: Vec<_> = layer_counts.iter().collect();
+    layers.sort_by(|a, b| b.1.cmp(a.1));
+    for (l, n) in &layers {
+        host.push_info(&format!("  {l}: {n}"));
     }
 }
 
