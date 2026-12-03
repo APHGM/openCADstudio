@@ -1,0 +1,161 @@
+name: Build
+
+# Triggers:
+#   - Every Monday 6am UTC (OCS releases every Sunday)
+#   - On any push to main (test your own changes immediately)
+#   - Manually from the Actions tab (workflow_dispatch)
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  # ── 1. Resolve the latest OCS release commit ────────────────────────────────
+  resolve-ocs:
+    name: Resolve OCS release
+    runs-on: ubuntu-latest
+    outputs:
+      tag:    ${{ steps.ocs.outputs.tag }}
+      commit: ${{ steps.ocs.outputs.commit }}
+      api:    ${{ steps.ocs.outputs.api }}
+
+    steps:
+      - name: Get latest OCS release
+        id: ocs
+        run: |
+          # Latest release tag
+          TAG=$(curl -sf https://api.github.com/repos/HakanSeven12/OpenCADStudio/releases/latest \
+            | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
+
+          # Resolve tag → commit SHA (handle both lightweight and annotated tags)
+          REF=$(curl -sf "https://api.github.com/repos/HakanSeven12/OpenCADStudio/git/refs/tags/$TAG")
+          TYPE=$(echo "$REF" | python3 -c "import sys,json; print(json.load(sys.stdin)['object']['type'])")
+          SHA=$(echo  "$REF" | python3 -c "import sys,json; print(json.load(sys.stdin)['object']['sha'])")
+          if [ "$TYPE" = "tag" ]; then
+            SHA=$(curl -sf "https://api.github.com/repos/HakanSeven12/OpenCADStudio/git/tags/$SHA" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin)['object']['sha'])")
+          fi
+
+          # Read API_VERSION from manifest.rs at that exact commit
+          API=$(curl -sf "https://raw.githubusercontent.com/HakanSeven12/OpenCADStudio/$SHA/crates/ocs_plugin_api/src/manifest.rs" \
+            | grep 'pub const API_VERSION' \
+            | grep -oP '\d+' | head -1)
+
+          echo "tag=$TAG"       >> $GITHUB_OUTPUT
+          echo "commit=$SHA"    >> $GITHUB_OUTPUT
+          echo "api=$API"       >> $GITHUB_OUTPUT
+          echo "OCS $TAG  commit=$SHA  API_VERSION=$API"
+
+  # ── 2. Build on each platform ───────────────────────────────────────────────
+  build:
+    name: Build (${{ matrix.target }})
+    needs: resolve-ocs
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: ocs_pointcloud_clip.dll
+
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: libocs_pointcloud_clip.so
+
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: libocs_pointcloud_clip.dylib
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pin ocs_plugin_api to latest OCS commit
+        shell: bash
+        run: |
+          sed -i 's/rev = "[a-f0-9]*"/rev = "${{ needs.resolve-ocs.outputs.commit }}"/' Cargo.toml
+          echo "Pinned to OCS ${{ needs.resolve-ocs.outputs.tag }} (${{ needs.resolve-ocs.outputs.commit }})"
+          cat Cargo.toml
+
+      - name: Update plugin.toml api_version
+        shell: bash
+        run: |
+          sed -i 's/^api_version = .*/api_version = ${{ needs.resolve-ocs.outputs.api }}/' plugin.toml
+          echo "plugin.toml api_version set to ${{ needs.resolve-ocs.outputs.api }}"
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocs-pointcloud-clip-${{ matrix.target }}
+          path: |
+            target/release/${{ matrix.artifact }}
+            plugin.toml
+          retention-days: 30
+
+  # ── 3. Publish a GitHub release (schedule + manual only) ────────────────────
+  release:
+    name: Publish release
+    needs: [resolve-ocs, build]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Flatten and rename for release
+        run: |
+          mkdir -p release
+          # Windows
+          cp artifacts/ocs-pointcloud-clip-x86_64-pc-windows-msvc/ocs_pointcloud_clip.dll \
+             release/ocs_pointcloud_clip-windows-x86_64.dll || true
+          cp artifacts/ocs-pointcloud-clip-x86_64-pc-windows-msvc/plugin.toml \
+             release/plugin.toml || true
+          # Linux
+          cp artifacts/ocs-pointcloud-clip-x86_64-unknown-linux-gnu/libocs_pointcloud_clip.so \
+             release/ocs_pointcloud_clip-linux-x86_64.so || true
+          # macOS
+          cp artifacts/ocs-pointcloud-clip-x86_64-apple-darwin/libocs_pointcloud_clip.dylib \
+             release/ocs_pointcloud_clip-macos-x86_64.dylib || true
+          ls -lh release/
+
+      - name: Create / update GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: plugin-${{ needs.resolve-ocs.outputs.tag }}
+          name: "Point Cloud Clip — OCS ${{ needs.resolve-ocs.outputs.tag }}"
+          body: |
+            Auto-built against **Open CAD Studio ${{ needs.resolve-ocs.outputs.tag }}**
+            Plugin API version: **${{ needs.resolve-ocs.outputs.api }}**
+
+            ## Install
+            1. Download the `.dll` (Windows), `.so` (Linux), or `.dylib` (macOS) for your platform
+            2. Copy it **and** `plugin.toml` to:
+               - Windows: `%APPDATA%\OpenCADStudio\plugins\com.geocentroid.pcclip\`
+               - Linux/macOS: `~/.config/OpenCADStudio/plugins/com.geocentroid.pcclip/`
+            3. Restart Open CAD Studio
+
+            ## Commands
+            | Command | Action |
+            |---|---|
+            | `PC_CLIP` | Draw clip region (narrows view) |
+            | `PC_BACK` | Go back one clip level |
+            | `PC_RELEASE` | Remove all clips |
+            | `PC_STATUS` | Show current clip depth |
+          files: release/*
+          make_latest: true
