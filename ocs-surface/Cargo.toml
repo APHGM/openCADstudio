@@ -1,0 +1,14 @@
+[package]
+name = "ocs-surface"
+version = "0.1.0"
+edition = "2021"
+description = "Civil surface tools for Open CAD Studio: TIN generation and contour extraction"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Pinned to OCS v2026.48 (API v33) — CI patches this to the latest release
+ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio.git", rev = "fe7adfcef1475a785961500cdce7965ce2fb0a2a", features = ["host"] }
+delaunator = "1"
