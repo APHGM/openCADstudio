@@ -1665,10 +1665,13 @@ impl InteractiveCommand for PcLoadCommand {
 
     fn modal_dialog(&self) -> Option<DialogDef> {
         Some(DialogDef::new("Load Point Cloud Tiles")
-            .with_control(DialogControl::FolderPicker {
+            .with_control(DialogControl::FilePicker {
                 id: "folder".to_string(),
-                label: "Tile folder (all .las/.laz files will be loaded)".to_string(),
+                label: "Pick any .las/.laz file from the tile folder (all tiles in that folder load)".to_string(),
                 default_path: String::new(),
+                filter_name: "LAS/LAZ point cloud".to_string(),
+                extensions: vec!["las".to_string(), "laz".to_string()],
+                save: false,
             })
             .with_control(DialogControl::Number {
                 id: "cell_m".to_string(),
@@ -1708,10 +1711,15 @@ impl InteractiveCommand for PcLoadCommand {
             _ => return CommandStep::Cancel,
         };
 
-        let folder = match values.get("folder") {
+        // User picks any file from the tile folder; we load the whole folder
+        let tile_path = match values.get("folder") {
             Some(DialogValue::FilePath(p)) if !p.is_empty() => p.clone(),
             _ => return CommandStep::Cancel,
         };
+        let folder = std::path::Path::new(&tile_path)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(tile_path);
 
         let cell_m = match values.get("cell_m") {
             Some(DialogValue::Number(v)) if *v > 0.0 => *v,
