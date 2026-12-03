@@ -591,18 +591,28 @@ impl InteractiveCommand for TinContourCommand {
         Some(DialogDef::new("Generate Contours")
             .with_control(DialogControl::Number {
                 id: "minor_interval".to_string(),
-                label: format!("Minor contour interval m  (Z range {:.2}–{:.2})", self.z_min, self.z_max),
+                label: format!("Minor contour interval m  (Z {:.2}–{:.2})", self.z_min, self.z_max),
                 default: 0.25, min: Some(0.001), max: None, step: Some(0.25),
             })
             .with_control(DialogControl::Number {
-                id: "major_interval".to_string(),
-                label: "Major contour interval m".to_string(),
-                default: 1.0, min: Some(0.001), max: None, step: Some(0.5),
+                id: "major_every".to_string(),
+                label: "Major every N minor contours".to_string(),
+                default: 5.0, min: Some(1.0), max: None, step: Some(1.0),
             })
             .with_control(DialogControl::Number {
                 id: "label_every".to_string(),
                 label: "Label every m along major contours (0 = none)".to_string(),
                 default: 10.0, min: Some(0.0), max: None, step: Some(5.0),
+            })
+            .with_control(DialogControl::Choice {
+                id: "label_pos".to_string(),
+                label: "Label position".to_string(),
+                options: vec![
+                    "Above contour".to_string(),
+                    "On contour (trim line)".to_string(),
+                    "Below contour".to_string(),
+                ],
+                default_index: 0,
             })
             .with_control(DialogControl::Number {
                 id: "text_height".to_string(),
@@ -622,13 +632,18 @@ impl InteractiveCommand for TinContourCommand {
             Some(DialogValue::Number(v)) if *v > 0.0 => *v,
             _ => 0.25,
         };
-        let major = match values.get("major_interval") {
-            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
-            _ => 1.0,
+        let major_every = match values.get("major_every") {
+            Some(DialogValue::Number(v)) if *v >= 1.0 => v.round() as usize,
+            _ => 5,
         };
         let label_every = match values.get("label_every") {
             Some(DialogValue::Number(v)) if *v > 0.0 => Some(*v),
             _ => None,
+        };
+        // 0 = above, 1 = on contour (trim), 2 = below
+        let label_pos = match values.get("label_pos") {
+            Some(DialogValue::Choice { index, .. }) => *index,
+            _ => 0,
         };
         let text_height = match values.get("text_height") {
             Some(DialogValue::Number(v)) if *v > 0.0 => *v,
@@ -641,10 +656,11 @@ impl InteractiveCommand for TinContourCommand {
         if first_level > last_level + eps { return CommandStep::Cancel; }
 
         let mut entities: Vec<EntityType> = Vec::new();
+        let mut level_idx = 0usize;
         let mut level = first_level;
+
         while level <= last_level + eps {
-            // A level is "major" if it's an integer multiple of `major`
-            let is_major = ((level / major).round() * major - level).abs() < minor * 0.01;
+            let is_major = level_idx % major_every == 0;
             let layer = if is_major { "TIN_CONTOUR_MAJOR" } else { "TIN_CONTOUR_MINOR" };
 
             let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
@@ -656,23 +672,42 @@ impl InteractiveCommand for TinContourCommand {
                 let chains = chain_segments(segs);
                 for chain in &chains {
                     if chain.len() < 2 { continue; }
-                    let mut pl = LwPolyline::new();
-                    pl.common.layer = layer.to_string();
-                    pl.elevation = level;
-                    pl.vertices = chain.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
-                    entities.push(EntityType::LwPolyline(pl));
 
-                    if is_major {
-                        if let Some(every) = label_every {
-                            for txt in place_contour_labels(chain, level, every, text_height) {
-                                entities.push(EntityType::Text(txt));
+                    if is_major && label_every.is_some() {
+                        let every = label_every.unwrap();
+                        let (texts, gaps) = build_contour_labels(chain, level, every, text_height, label_pos);
+
+                        if label_pos == 1 && !gaps.is_empty() {
+                            // On contour: split polyline at label gaps
+                            for sub in split_chain_at_gaps(chain, &gaps) {
+                                if sub.len() < 2 { continue; }
+                                let mut pl = LwPolyline::new();
+                                pl.common.layer = layer.to_string();
+                                pl.elevation = level;
+                                pl.vertices = sub.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
+                                entities.push(EntityType::LwPolyline(pl));
                             }
+                        } else {
+                            let mut pl = LwPolyline::new();
+                            pl.common.layer = layer.to_string();
+                            pl.elevation = level;
+                            pl.vertices = chain.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
+                            entities.push(EntityType::LwPolyline(pl));
                         }
+
+                        for txt in texts { entities.push(EntityType::Text(txt)); }
+                    } else {
+                        let mut pl = LwPolyline::new();
+                        pl.common.layer = layer.to_string();
+                        pl.elevation = level;
+                        pl.vertices = chain.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
+                        entities.push(EntityType::LwPolyline(pl));
                     }
                 }
             }
 
             level += minor;
+            level_idx += 1;
         }
 
         if entities.is_empty() { CommandStep::Cancel } else { CommandStep::CommitManyAndEnd(entities) }
@@ -950,28 +985,47 @@ fn chain_segments(segs: Vec<([f64; 2], [f64; 2])>) -> Vec<Vec<[f64; 2]>> {
     chains
 }
 
-/// Place elevation TEXT labels every `every` metres along a contour chain.
-fn place_contour_labels(chain: &[[f64; 2]], z: f64, every: f64, height: f64) -> Vec<Text> {
-    let mut labels: Vec<Text> = Vec::new();
+/// Build contour TEXT labels and (for "on contour") gap intervals.
+/// `label_pos`: 0 = above, 1 = on contour (trim), 2 = below.
+/// Returns (texts, gaps) where gaps is sorted Vec<(start_dist, end_dist)>.
+fn build_contour_labels(
+    chain: &[[f64; 2]], z: f64, every: f64, height: f64, label_pos: usize,
+) -> (Vec<Text>, Vec<(f64, f64)>) {
     let label = format!("{:.2}", z);
+    // Gap half-width: approx text width / 2 + small margin
+    let gap_half = label.len() as f64 * 0.6 * height / 2.0 + height * 0.25;
+    // Perpendicular offset for above/below
+    let perp_offset = match label_pos {
+        0 =>  height * 0.7,
+        2 => -height * 0.7,
+        _ => 0.0,
+    };
+
+    let mut texts: Vec<Text> = Vec::new();
+    let mut gaps:  Vec<(f64, f64)> = Vec::new();
     let mut next = every / 2.0;
-    let mut acc = 0.0;
+    let mut acc  = 0.0_f64;
 
     for w in chain.windows(2) {
-        let (ax, ay) = (w[0][0], w[0][1]);
-        let (bx, by) = (w[1][0], w[1][1]);
-        let dx = bx - ax;
-        let dy = by - ay;
+        let ax = w[0][0]; let ay = w[0][1];
+        let bx = w[1][0]; let by = w[1][1];
+        let dx = bx - ax; let dy = by - ay;
         let seg_len = (dx * dx + dy * dy).sqrt();
         if seg_len < 1e-9 { continue; }
 
         while next < acc + seg_len {
             let t = (next - acc) / seg_len;
-            let lx = ax + t * dx;
-            let ly = ay + t * dy;
+            let cx = ax + t * dx;
+            let cy = ay + t * dy;
 
-            // Keep text readable — flip if angle points left/down
-            let mut angle = dy.atan2(dx);
+            // Unit tangent and left-perpendicular
+            let tx = dx / seg_len; let ty = dy / seg_len;
+            let px = -ty;          let py =  tx;
+
+            let lx = cx + px * perp_offset;
+            let ly = cy + py * perp_offset;
+
+            let mut angle = ty.atan2(tx);
             if angle > std::f64::consts::FRAC_PI_2 || angle < -std::f64::consts::FRAC_PI_2 {
                 angle += std::f64::consts::PI;
             }
@@ -983,7 +1037,11 @@ fn place_contour_labels(chain: &[[f64; 2]], z: f64, every: f64, height: f64) -> 
             txt.vertical_alignment = TextVerticalAlignment::Middle;
             txt.alignment_point = Some(Vector3::new(lx, ly, z));
             txt.common.layer = "TIN_CONTOUR_LABEL".to_string();
-            labels.push(txt);
+            texts.push(txt);
+
+            if label_pos == 1 {
+                gaps.push((next - gap_half, next + gap_half));
+            }
 
             next += every;
         }
@@ -991,7 +1049,72 @@ fn place_contour_labels(chain: &[[f64; 2]], z: f64, every: f64, height: f64) -> 
         acc += seg_len;
     }
 
-    labels
+    (texts, gaps)
+}
+
+/// Split a chain into sub-chains with gaps removed at specified distance intervals.
+/// `gaps` must be sorted by start distance and non-overlapping.
+fn split_chain_at_gaps(chain: &[[f64; 2]], gaps: &[(f64, f64)]) -> Vec<Vec<[f64; 2]>> {
+    if gaps.is_empty() { return vec![chain.to_vec()]; }
+
+    let mut subchains: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut current: Vec<[f64; 2]> = vec![chain[0]];
+    let mut acc = 0.0_f64;
+    let mut g = 0usize;
+    let mut in_gap = false;
+
+    for w in chain.windows(2) {
+        let ax = w[0][0]; let ay = w[0][1];
+        let bx = w[1][0]; let by = w[1][1];
+        let dx = bx - ax; let dy = by - ay;
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len < 1e-9 { acc += seg_len; continue; }
+        let seg_end = acc + seg_len;
+
+        loop {
+            if g >= gaps.len() {
+                if !in_gap { current.push([bx, by]); }
+                break;
+            }
+            let (gs, ge) = gaps[g];
+
+            if in_gap {
+                if ge <= seg_end {
+                    // Gap ends within this segment
+                    let t = (ge - acc) / seg_len;
+                    current.push([ax + t * dx, ay + t * dy]);
+                    in_gap = false;
+                    g += 1;
+                    // May have another gap starting in same segment
+                } else {
+                    break; // still in gap past segment end
+                }
+            } else {
+                if gs >= seg_end {
+                    // Next gap is after this segment
+                    current.push([bx, by]);
+                    break;
+                }
+                // Gap starts within (or at) this segment
+                if gs > acc {
+                    let t = (gs - acc) / seg_len;
+                    current.push([ax + t * dx, ay + t * dy]);
+                }
+                if current.len() >= 2 {
+                    subchains.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+                in_gap = true;
+                // Check if gap also ends in this segment (don't increment g yet)
+            }
+        }
+
+        acc = seg_end;
+    }
+
+    if !in_gap && current.len() >= 2 { subchains.push(current); }
+    subchains
 }
 
 /// Ray-casting point-in-polygon test. `ring` is a list of [x,y,z] vertices.
