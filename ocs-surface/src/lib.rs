@@ -220,12 +220,12 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
 struct TinBuildCommand {
     poly_layers: Vec<String>,
     polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>>,
-    all_pts: Vec<([f64; 3], String)>, // (xyz, layer_name)
+    all_pts: Vec<([f64; 3], String)>,
 }
 
 impl InteractiveCommand for TinBuildCommand {
     fn prompt(&self) -> String {
-        "Select boundary layer in dialog, then click OK".to_string()
+        "Select options in dialog, then click Build TIN".to_string()
     }
 
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
@@ -233,21 +233,18 @@ impl InteractiveCommand for TinBuildCommand {
     }
 
     fn modal_dialog(&self) -> Option<DialogDef> {
-        let mut void_options = vec!["(none — triangulate everything)".to_string()];
+        let mut void_options = vec!["(none)".to_string()];
         void_options.extend(self.poly_layers.clone());
+
+        let mut boundary_options = vec!["(entire file — no boundary)".to_string()];
+        boundary_options.extend(self.poly_layers.clone());
 
         Some(
             DialogDef::new("Build TIN Surface")
-                .with_control(DialogControl::InfoText {
-                    text: "Select the polygon layer that defines the TIN boundary.\n\
-                           Optionally pick a void (hole) layer to exclude from the surface."
-                        .to_string(),
-                    align_h: None,
-                })
                 .with_control(DialogControl::Choice {
                     id: "poly_layer".to_string(),
                     label: "Boundary Layer".to_string(),
-                    options: self.poly_layers.clone(),
+                    options: boundary_options,
                     default_index: 0,
                 })
                 .with_control(DialogControl::Choice {
@@ -264,6 +261,14 @@ impl InteractiveCommand for TinBuildCommand {
                     max: None,
                     step: Some(1.0),
                 })
+                .with_control(DialogControl::FilePicker {
+                    id: "landxml_path".to_string(),
+                    label: "Export LandXML (Civil 3D)".to_string(),
+                    default_path: String::new(),
+                    filter_name: "LandXML".to_string(),
+                    extensions: vec!["xml".to_string()],
+                    save: true,
+                })
                 .submit_label("Build TIN"),
         )
     }
@@ -275,10 +280,12 @@ impl InteractiveCommand for TinBuildCommand {
         };
 
         // ── Parse dialog values ───────────────────────────────────────────────
-        let poly_layer = match values.get("poly_layer") {
-            Some(DialogValue::Choice { text, .. }) => text.clone(),
-            _ => self.poly_layers.first().cloned().unwrap_or_default(),
+        let poly_layer_choice = match values.get("poly_layer") {
+            Some(DialogValue::Choice { index, text }) => (*index, text.clone()),
+            _ => (0, String::new()),
         };
+        let entire_file = poly_layer_choice.0 == 0; // index 0 = "entire file"
+        let poly_layer = poly_layer_choice.1;
 
         let void_layer_opt: Option<String> = match values.get("void_layer") {
             Some(DialogValue::Choice { index, text }) if *index > 0 => Some(text.clone()),
@@ -290,99 +297,108 @@ impl InteractiveCommand for TinBuildCommand {
             _ => None,
         };
 
-        // ── Get boundary polygons for selected layer ──────────────────────────
-        let boundary_rings = match self.polys_by_layer.get(&poly_layer) {
-            Some(rings) if !rings.is_empty() => rings.clone(),
-            _ => {
-                return CommandStep::Cancel; // no rings for this layer
-            }
+        let landxml_path: Option<String> = match values.get("landxml_path") {
+            Some(DialogValue::FilePath(p)) if !p.is_empty() => Some(p.clone()),
+            _ => None,
         };
 
-        // ── Get void polygons ─────────────────────────────────────────────────
+        // ── Get boundary / void rings ─────────────────────────────────────────
+        let boundary_rings: Vec<Vec<[f64; 3]>> = if entire_file {
+            vec![] // no boundary clipping
+        } else {
+            self.polys_by_layer.get(&poly_layer)
+                .cloned()
+                .unwrap_or_default()
+        };
+
         let void_rings: Vec<Vec<[f64; 3]>> = void_layer_opt
             .as_deref()
             .and_then(|l| self.polys_by_layer.get(l))
             .cloned()
             .unwrap_or_default();
 
-        // ── Collect interior points: inside any boundary, outside all voids ──
-        // Exclude points from boundary and void layers themselves
-        let exclude_layers: Vec<&str> = {
-            let mut ex = vec![poly_layer.as_str(), "TIN", "TIN_CONTOUR"];
-            if let Some(vl) = void_layer_opt.as_deref() { ex.push(vl); }
+        if !entire_file && boundary_rings.is_empty() {
+            return CommandStep::Cancel;
+        }
+
+        // ── Collect points ────────────────────────────────────────────────────
+        let exclude_layers: std::collections::HashSet<&str> = {
+            let mut ex = std::collections::HashSet::new();
+            ex.insert("TIN"); ex.insert("TIN_CONTOUR");
+            if !entire_file { ex.insert(poly_layer.as_str()); }
+            if let Some(vl) = void_layer_opt.as_deref() { ex.insert(vl); }
             ex
         };
 
-        let mut interior_pts: Vec<[f64; 3]> = self.all_pts.iter()
-            .filter(|(_, layer)| !exclude_layers.contains(&layer.as_str()))
+        let mut pts: Vec<[f64; 3]> = self.all_pts.iter()
+            .filter(|(_, layer)| !exclude_layers.contains(layer.as_str()))
             .filter(|(pt, _)| {
                 let p2 = [pt[0], pt[1]];
-                boundary_rings.iter().any(|ring| point_in_ring(p2, ring))
-                    && !void_rings.iter().any(|ring| point_in_ring(p2, ring))
+                let in_boundary = entire_file
+                    || boundary_rings.iter().any(|r| point_in_ring(p2, r));
+                let in_void = void_rings.iter().any(|r| point_in_ring(p2, r));
+                in_boundary && !in_void
             })
             .map(|(pt, _)| *pt)
             .collect();
 
-        // ── Add boundary ring vertices as hard constraints ────────────────────
-        for ring in &boundary_rings {
-            interior_pts.extend(ring.iter().copied());
-        }
-        // Add void boundary vertices too (they are surface break lines)
-        for ring in &void_rings {
-            interior_pts.extend(ring.iter().copied());
+        // Add boundary / void ring vertices as hard constraints
+        for ring in boundary_rings.iter().chain(void_rings.iter()) {
+            pts.extend(ring.iter().copied());
         }
 
-        // ── Deduplicate to 1 mm grid ──────────────────────────────────────────
-        let mut seen: std::collections::HashSet<(i64, i64)> =
-            std::collections::HashSet::new();
-        interior_pts.retain(|p| {
+        // Deduplicate XY to 1 mm grid
+        let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
+        pts.retain(|p| {
             let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64);
             seen.insert(key)
         });
 
-        if interior_pts.len() < 3 {
+        if pts.len() < 3 {
             return CommandStep::Cancel;
         }
 
         // ── Delaunay triangulation ────────────────────────────────────────────
-        let del_pts: Vec<DelPoint> = interior_pts.iter()
+        let del_pts: Vec<DelPoint> = pts.iter()
             .map(|p| DelPoint { x: p[0], y: p[1] })
             .collect();
         let result = triangulate(&del_pts);
-
         if result.triangles.is_empty() {
             return CommandStep::Cancel;
         }
 
-        // ── Build Face3D entities, filtering by centroid ──────────────────────
+        // ── Build Face3D entities ─────────────────────────────────────────────
+        let mut tin_pts: Vec<[f64; 3]> = Vec::new(); // for LandXML export
+        let mut tin_tris: Vec<[usize; 3]> = Vec::new();
         let mut faces: Vec<EntityType> = Vec::new();
+
         for tri in result.triangles.chunks(3) {
             let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
-            let p0 = interior_pts[i0];
-            let p1 = interior_pts[i1];
-            let p2 = interior_pts[i2];
+            let p0 = pts[i0];
+            let p1 = pts[i1];
+            let p2 = pts[i2];
 
-            // Skip triangles whose centroid is outside boundary or inside a void
+            // Filter: centroid must be inside boundary and outside void
             let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
             let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
             let c2 = [cx, cy];
-
-            let inside_boundary = boundary_rings.iter().any(|r| point_in_ring(c2, r));
-            let inside_void = void_rings.iter().any(|r| point_in_ring(c2, r));
-
-            if !inside_boundary || inside_void {
+            let in_boundary = entire_file
+                || boundary_rings.iter().any(|r| point_in_ring(c2, r));
+            if !in_boundary || void_rings.iter().any(|r| point_in_ring(c2, r)) {
                 continue;
             }
 
-            // Apply max edge filter
+            // Max edge filter
             if let Some(me) = max_edge {
-                let d01 = dist2d(p0, p1);
-                let d12 = dist2d(p1, p2);
-                let d20 = dist2d(p2, p0);
-                if d01 > me || d12 > me || d20 > me {
+                if dist2d(p0, p1) > me || dist2d(p1, p2) > me || dist2d(p2, p0) > me {
                     continue;
                 }
             }
+
+            // Collect for LandXML
+            let base = tin_pts.len();
+            tin_pts.push(p0); tin_pts.push(p1); tin_pts.push(p2);
+            tin_tris.push([base, base + 1, base + 2]);
 
             let mut face = Face3D::triangle(
                 Vector3::new(p0[0], p0[1], p0[2]),
@@ -391,6 +407,11 @@ impl InteractiveCommand for TinBuildCommand {
             );
             face.common.layer = "TIN".to_string();
             faces.push(EntityType::Face3D(face));
+        }
+
+        // ── LandXML export ────────────────────────────────────────────────────
+        if let Some(path) = landxml_path {
+            let _ = write_landxml(&path, &tin_pts, &tin_tris, "DTM");
         }
 
         if faces.is_empty() {
@@ -699,6 +720,34 @@ fn dist2d(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     (dx * dx + dy * dy).sqrt()
+}
+
+fn write_landxml(path: &str, pts: &[[f64; 3]], tris: &[[usize; 3]], name: &str) -> std::io::Result<()> {
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    xml.push_str("<LandXML version=\"1.2\" xmlns=\"http://www.landxml.org/schema/LandXML-1.2\"\n");
+    xml.push_str("        xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n");
+    xml.push_str("        xsi:schemaLocation=\"http://www.landxml.org/schema/LandXML-1.2 http://www.landxml.org/schema/LandXML-1.2/LandXML-1.2.xsd\">\n");
+    xml.push_str("  <Surfaces>\n");
+    xml.push_str(&format!("    <Surface name=\"{}\">\n", name));
+    xml.push_str("      <Definition surfType=\"TIN\">\n");
+    xml.push_str("        <Pnts>\n");
+    for (i, p) in pts.iter().enumerate() {
+        xml.push_str(&format!("          <P id=\"{}\">{:.4} {:.4} {:.4}</P>\n",
+            i + 1, p[1], p[0], p[2])); // LandXML uses N E Elev
+    }
+    xml.push_str("        </Pnts>\n");
+    xml.push_str("        <Faces>\n");
+    for tri in tris {
+        xml.push_str(&format!("          <F>{} {} {}</F>\n",
+            tri[0] + 1, tri[1] + 1, tri[2] + 1));
+    }
+    xml.push_str("        </Faces>\n");
+    xml.push_str("      </Definition>\n");
+    xml.push_str("    </Surface>\n");
+    xml.push_str("  </Surfaces>\n");
+    xml.push_str("</LandXML>\n");
+    std::fs::write(path, xml)
 }
 
 /// Intersect a triangle with a horizontal plane at Z=level.
