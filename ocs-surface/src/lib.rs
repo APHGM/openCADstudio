@@ -61,6 +61,7 @@ impl Default for PcState {
 
 std::thread_local! {
     static PC: std::cell::RefCell<PcState> = std::cell::RefCell::new(PcState::default());
+    static PC_LAST_MSG: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
 }
 
 // ── Manifest ──────────────────────────────────────────────────────────────────
@@ -234,6 +235,7 @@ impl BuiltinPlugin for SurfacePlugin {
             "PC_CLASS"   => { host.start_interactive(Box::new(PcClassCommand::new()));   true }
             "PC_SECTION" => { host.start_interactive(Box::new(PcSectionCommand::new())); true }
             "PC_CLEAR"   => { cmd_pc_clear(host);    true }
+            "_PC_ERR"    => { PC_LAST_MSG.with(|m| host.push_error(&m.borrow())); true }
             _ => false,
         }
     }
@@ -1456,7 +1458,7 @@ fn pc_load_folder(folder: &str, cell_m: f64, classes: &[u8]) -> Result<usize, St
         state.z_max = z_max;
     });
 
-    Ok(0usize) // display count computed later via pc_build_entities
+    Ok(PC.with(|pc| pc.borrow().points.len()))
 }
 
 /// Read a single LAS/LAZ file, optionally filtering by classification.
@@ -1741,8 +1743,14 @@ impl InteractiveCommand for PcLoadCommand {
             _ => PcDisplayMode::Elevation,
         };
 
-        if pc_load_folder(&folder, cell_m, &classes).is_err() {
-            return CommandStep::Cancel;
+        match pc_load_folder(&folder, cell_m, &classes) {
+            Err(e) => {
+                PC_LAST_MSG.with(|m| *m.borrow_mut() = format!("PC_LOAD failed: {e}"));
+                return CommandStep::Dispatch("_PC_ERR".to_string());
+            }
+            Ok(n) => {
+                PC_LAST_MSG.with(|m| *m.borrow_mut() = format!("Loaded {n} points from {folder}"));
+            }
         }
 
         PC.with(|pc| {
@@ -1751,6 +1759,9 @@ impl InteractiveCommand for PcLoadCommand {
             state.snap_classes = classes;
             state.decimation_cell = cell_m;
         });
+
+        let count = PC.with(|pc| pc.borrow().points.len());
+        PC_LAST_MSG.with(|m| *m.borrow_mut() = format!("Loaded {count} points — placing entities…"));
 
         CommandStep::CommitManyAndEnd(pc_build_entities(cell_m))
     }
