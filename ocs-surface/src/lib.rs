@@ -383,7 +383,7 @@ impl InteractiveCommand for TinBuildCommand {
             let m = handles.len();
             for i in 0..m {
                 let a = handles[i]; let b = handles[(i+1) % m];
-                if a != b { let _ = cdt.add_constraint(a, b); }
+                if a != b { cdt.add_constraint_and_split(a, b, |p| p); }
             }
         };
 
@@ -402,7 +402,34 @@ impl InteractiveCommand for TinBuildCommand {
                 if let Some(h) = ins_pt(&mut cdt, &mut xy_map, p) { handles.push(h); }
             }
             for w in handles.windows(2) {
-                if w[0] != w[1] { let _ = cdt.add_constraint(w[0], w[1]); }
+                if w[0] != w[1] { cdt.add_constraint_and_split(w[0], w[1], |p| p); }
+            }
+        }
+
+        // Register Z for any Steiner points inserted by add_constraint_and_split
+        {
+            let known_pts: Vec<((i64, i64), f64)> = xy_map.iter()
+                .map(|(&k, &(_, z))| (k, z))
+                .collect();
+            let mut new_entries: Vec<((i64, i64), (FixedVertexHandle, f64))> = Vec::new();
+            for v in cdt.vertices() {
+                let pos = v.position();
+                let k = gk(pos.x, pos.y);
+                if !xy_map.contains_key(&k) {
+                    let z = known_pts.iter()
+                        .map(|&((kx, ky), z)| {
+                            let dx = kx as f64 / 1000.0 - pos.x;
+                            let dy = ky as f64 / 1000.0 - pos.y;
+                            (dx * dx + dy * dy, z)
+                        })
+                        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|(_, z)| z)
+                        .unwrap_or(0.0);
+                    new_entries.push((k, (v.fix(), z)));
+                }
+            }
+            for (k, entry) in new_entries {
+                xy_map.insert(k, entry);
             }
         }
 
@@ -737,6 +764,17 @@ fn collect_breaklines(host: &mut dyn HostApi) -> Vec<Vec<[f64; 3]>> {
             _ => return,
         };
         if pts.len() >= 2 { blines.push(pts); }
+    });
+
+    // OCS reports 3D polylines as POLYLINE3D — query explicitly since "POLYLINE"
+    // type filter may not match POLYLINE3D entities in all OCS versions.
+    query_all(host, "POLYLINE3D", &mut |e| {
+        if let EntityType::Polyline3D(pl) = e {
+            let pts: Vec<[f64; 3]> = pl.vertices.iter()
+                .map(|v| [v.position.x, v.position.y, v.position.z])
+                .collect();
+            if pts.len() >= 2 { blines.push(pts); }
+        }
     });
 
     blines
