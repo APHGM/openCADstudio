@@ -1663,15 +1663,25 @@ impl InteractiveCommand for PcLoadCommand {
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
 
     fn modal_dialog(&self) -> Option<DialogDef> {
+        // Show native Windows folder picker on a fresh STA thread; fall back
+        // to empty string if the user cancels or if the dialog can't open.
+        let picked = std::thread::spawn(|| {
+            rfd::FileDialog::new()
+                .set_title("Select tile folder containing .las/.laz files")
+                .pick_folder()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        }).join().unwrap_or_default();
+
         Some(DialogDef::new("Load Point Cloud Tiles")
             .with_control(DialogControl::InfoText {
-                text: "Paste the full path to the folder containing your .las / .laz tiles.".to_string(),
+                text: "Confirm the tile folder path and options, then click Load.".to_string(),
                 align_h: None,
             })
             .with_control(DialogControl::Text {
                 id: "folder".to_string(),
                 label: "Tile folder path".to_string(),
-                default: String::new(),
+                default: picked,
             })
             .with_control(DialogControl::Number {
                 id: "cell_m".to_string(),
