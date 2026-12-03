@@ -7,5 +7,5 @@ description = "TIN generation and contour extraction for Open CAD Studio"
 [opencad]
 api_version = 33
 ribbon_order = 91
-command_prefixes = ["TIN_"]
+command_prefixes = ["TIN_", "PC_"]
 xdata_apps = ["TINSURFACE"]
