@@ -229,10 +229,10 @@ impl BuiltinPlugin for SurfacePlugin {
             "TIN_CONTOUR" => { cmd_tin_contour(host); true }
             "TIN_CLEAR"   => { cmd_tin_clear(host);   true }
             "TIN_LAYERS"  => { cmd_tin_layers(host);  true }
-            "PC_LOAD"    => { pc_clear_points(host); host.start_interactive(Box::new(PcLoadCommand::new()));    true }
-            "PC_DISPLAY" => { pc_clear_points(host); host.start_interactive(Box::new(PcDisplayCommand::new())); true }
-            "PC_CLASS"   => { pc_clear_points(host); host.start_interactive(Box::new(PcClassCommand::new()));   true }
-            "PC_SECTION" => { pc_clear_section(host); host.start_interactive(Box::new(PcSectionCommand::new())); true }
+            "PC_LOAD"    => { host.start_interactive(Box::new(PcLoadCommand::new()));    true }
+            "PC_DISPLAY" => { host.start_interactive(Box::new(PcDisplayCommand::new())); true }
+            "PC_CLASS"   => { host.start_interactive(Box::new(PcClassCommand::new()));   true }
+            "PC_SECTION" => { host.start_interactive(Box::new(PcSectionCommand::new())); true }
             "PC_CLEAR"   => { cmd_pc_clear(host);    true }
             _ => false,
         }
