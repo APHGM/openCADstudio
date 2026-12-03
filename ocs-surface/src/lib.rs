@@ -1,6 +1,10 @@
-use ocs_plugin_api::host::{BuiltinPlugin, CommandRequest, HostApi, HostNotification};
+use ocs_plugin_api::host::{
+    BuiltinPlugin, CommandRequest, CommandStep, HostApi, HostNotification,
+    InteractiveCommand,
+};
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
 use ocs_plugin_api::ribbon::{CadModule, IconKind, ModuleEvent, RibbonGroup, RibbonItem, ToolDef};
+use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogValue};
 
 use ocs_plugin_api::host::document::{
     EntityType,
@@ -9,6 +13,7 @@ use ocs_plugin_api::host::document::{
 };
 
 use delaunator::{triangulate, Point as DelPoint};
+use std::collections::HashMap;
 
 // ── Manifest ──────────────────────────────────────────────────────────────────
 
@@ -74,18 +79,17 @@ impl BuiltinPlugin for SurfacePlugin {
     fn ribbon(&self) -> Box<dyn CadModule> { Box::new(SurfaceModule::new()) }
 
     fn on_load(&mut self, host: &mut dyn HostApi) {
-        // Create TIN layers
         let _ = host.run_command(CommandRequest::RunQuiet {
             line: "-LAYER;NEW;TIN;;".to_string(),
         });
         let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;3;TIN;;".to_string(), // 3 = green
+            line: "-LAYER;COLOR;3;TIN;;".to_string(),
         });
         let _ = host.run_command(CommandRequest::RunQuiet {
             line: "-LAYER;NEW;TIN_CONTOUR;;".to_string(),
         });
         let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;2;TIN_CONTOUR;;".to_string(), // 2 = yellow
+            line: "-LAYER;COLOR;2;TIN_CONTOUR;;".to_string(),
         });
         host.push_info("Civil Surface loaded — TIN_BUILD / TIN_CONTOUR / TIN_CLEAR");
     }
@@ -104,77 +108,256 @@ impl BuiltinPlugin for SurfacePlugin {
 
 ocs_plugin_api::export_plugin!(SurfacePlugin);
 
-// ── TIN_BUILD ─────────────────────────────────────────────────────────────────
+// ── TIN_BUILD — interactive with layer-selection dialog ──────────────────────
 //
-// 1. Query every POINT entity in the document.
-// 2. Delaunay-triangulate their XY positions.
-// 3. Write one Face3D per triangle on the TIN layer.
+// Flow:
+//   1. Scan document for all LWPOLYLINE / POLYLINE layers (potential boundaries).
+//   2. Collect all 3D vertices from the document, tagged with their layer name.
+//   3. Show a modal dialog:  Boundary Layer / Void Layer (optional) / Max Edge.
+//   4. On OK: clip interior points to boundary polygon, exclude void polygons,
+//      Delaunay-triangulate, write 3DFACEs on layer TIN.
 
 fn cmd_tin_build(host: &mut dyn HostApi) {
-    let (points, counts) = collect_survey_points(host);
-    // Report what was found per entity type to help debugging
-    host.push_info(&format!(
-        "TIN_BUILD: found {} POINT, {} LINE, {} LWPOLYLINE, {} 3DFACE → {} unique XY vertices",
-        counts[0], counts[1], counts[2], counts[3], points.len()
-    ));
-    if points.len() < 3 {
+    // ── Step 1: scan for polygon-capable layers ──────────────────────────────
+    let mut poly_layer_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>> = HashMap::new();
+
+    // Collect LWPOLYLINEs grouped by layer (closed → potential boundaries)
+    query_all(host, "LWPOLYLINE", &mut |e| {
+        if let EntityType::LwPolyline(pl) = e {
+            let layer = pl.common.layer.clone();
+            // Skip TIN output layers
+            if layer == "TIN" || layer == "TIN_CONTOUR" { return; }
+            poly_layer_set.insert(layer.clone());
+            if pl.vertices.len() >= 3 {
+                let z = pl.elevation;
+                let ring: Vec<[f64; 3]> = pl.vertices.iter()
+                    .map(|v| [v.location.x, v.location.y, z])
+                    .collect();
+                polys_by_layer.entry(layer).or_default().push(ring);
+            }
+        }
+    });
+
+    let mut poly_layers: Vec<String> = poly_layer_set.into_iter().collect();
+    poly_layers.sort();
+
+    if poly_layers.is_empty() {
         host.push_error(
-            "TIN_BUILD: need at least 3 vertices with elevation. \
-             Open a DWG/DXF with survey data (POINT, LINE, LWPOLYLINE or 3DFACE entities).",
+            "TIN_BUILD: no LWPOLYLINE entities found. \
+             The document needs at least one closed polyline to define the boundary.",
         );
         return;
     }
 
-    host.push_info(&format!("TIN_BUILD: triangulating {} survey vertices…", points.len()));
+    host.push_info(&format!(
+        "TIN_BUILD: found {} LWPOLYLINE layer(s): {}",
+        poly_layers.len(),
+        poly_layers.join(", ")
+    ));
 
-    // Delaunay triangulation on XY
-    let del_pts: Vec<DelPoint> = points.iter()
-        .map(|p| DelPoint { x: p[0], y: p[1] })
-        .collect();
-    let result = triangulate(&del_pts);
+    // ── Step 2: collect all 3D survey vertices (tagged by layer) ─────────────
+    let all_pts = collect_all_3d_points(host);
+    host.push_info(&format!("TIN_BUILD: {} unique 3D vertices across all layers", all_pts.len()));
 
-    if result.triangles.is_empty() {
-        host.push_error("TIN_BUILD: triangulation produced no faces (all points collinear?)");
-        return;
+    // ── Step 3: launch interactive command with dialog ────────────────────────
+    let cmd = TinBuildCommand {
+        poly_layers,
+        polys_by_layer,
+        all_pts,
+    };
+    host.start_interactive(Box::new(cmd));
+}
+
+// ── TinBuildCommand ───────────────────────────────────────────────────────────
+
+struct TinBuildCommand {
+    poly_layers: Vec<String>,
+    polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>>,
+    all_pts: Vec<([f64; 3], String)>, // (xyz, layer_name)
+}
+
+impl InteractiveCommand for TinBuildCommand {
+    fn prompt(&self) -> String {
+        "Select boundary layer in dialog, then click OK".to_string()
     }
 
-    let n_tri = result.triangles.len() / 3;
-    host.push_info(&format!("TIN_BUILD: writing {} triangles to TIN layer…", n_tri));
-
-    host.begin_undo_group("TIN_BUILD");
-
-    // Switch to TIN layer
-    let _ = host.run_command(CommandRequest::RunQuiet {
-        line: "-LAYER;SET;TIN;;".to_string(),
-    });
-
-    // Write Face3D entities
-    let mut written = 0usize;
-    for tri in result.triangles.chunks(3) {
-        let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
-        let p0 = Vector3::new(points[i0][0], points[i0][1], points[i0][2]);
-        let p1 = Vector3::new(points[i1][0], points[i1][1], points[i1][2]);
-        let p2 = Vector3::new(points[i2][0], points[i2][1], points[i2][2]);
-
-        let mut face = Face3D::triangle(p0, p1, p2);
-        face.common.layer = "TIN".to_string();
-        host.add_entity(EntityType::Face3D(face));
-        written += 1;
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+        CommandStep::Done
     }
 
-    host.end_undo_group();
-    host.push_info(&format!("✓ TIN_BUILD: {} triangles written on layer TIN", written));
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        let mut void_options = vec!["(none — triangulate everything)".to_string()];
+        void_options.extend(self.poly_layers.clone());
+
+        Some(
+            DialogDef::new("Build TIN Surface")
+                .with_control(DialogControl::InfoText {
+                    text: "Select the polygon layer that defines the TIN boundary.\n\
+                           Optionally pick a void (hole) layer to exclude from the surface."
+                        .to_string(),
+                    align_h: None,
+                })
+                .with_control(DialogControl::Choice {
+                    id: "poly_layer".to_string(),
+                    label: "Boundary Layer".to_string(),
+                    options: self.poly_layers.clone(),
+                    default_index: 0,
+                })
+                .with_control(DialogControl::Choice {
+                    id: "void_layer".to_string(),
+                    label: "Void Layer (holes)".to_string(),
+                    options: void_options,
+                    default_index: 0,
+                })
+                .with_control(DialogControl::Number {
+                    id: "max_edge".to_string(),
+                    label: "Max Edge Length (0 = unlimited)".to_string(),
+                    default: 0.0,
+                    min: Some(0.0),
+                    max: None,
+                    step: Some(1.0),
+                })
+                .submit_label("Build TIN"),
+        )
+    }
+
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        let values = match response {
+            DialogResponse::Cancelled => return CommandStep::Cancel,
+            DialogResponse::Submitted(v) => v,
+        };
+
+        // ── Parse dialog values ───────────────────────────────────────────────
+        let poly_layer = match values.get("poly_layer") {
+            Some(DialogValue::Choice { text, .. }) => text.clone(),
+            _ => self.poly_layers.first().cloned().unwrap_or_default(),
+        };
+
+        let void_layer_opt: Option<String> = match values.get("void_layer") {
+            Some(DialogValue::Choice { index, text }) if *index > 0 => Some(text.clone()),
+            _ => None,
+        };
+
+        let max_edge: Option<f64> = match values.get("max_edge") {
+            Some(DialogValue::Number(v)) if *v > 0.0 => Some(*v),
+            _ => None,
+        };
+
+        // ── Get boundary polygons for selected layer ──────────────────────────
+        let boundary_rings = match self.polys_by_layer.get(&poly_layer) {
+            Some(rings) if !rings.is_empty() => rings.clone(),
+            _ => {
+                return CommandStep::Cancel; // no rings for this layer
+            }
+        };
+
+        // ── Get void polygons ─────────────────────────────────────────────────
+        let void_rings: Vec<Vec<[f64; 3]>> = void_layer_opt
+            .as_deref()
+            .and_then(|l| self.polys_by_layer.get(l))
+            .cloned()
+            .unwrap_or_default();
+
+        // ── Collect interior points: inside any boundary, outside all voids ──
+        // Exclude points from boundary and void layers themselves
+        let exclude_layers: Vec<&str> = {
+            let mut ex = vec![poly_layer.as_str(), "TIN", "TIN_CONTOUR"];
+            if let Some(vl) = void_layer_opt.as_deref() { ex.push(vl); }
+            ex
+        };
+
+        let mut interior_pts: Vec<[f64; 3]> = self.all_pts.iter()
+            .filter(|(_, layer)| !exclude_layers.contains(&layer.as_str()))
+            .filter(|(pt, _)| {
+                let p2 = [pt[0], pt[1]];
+                boundary_rings.iter().any(|ring| point_in_ring(p2, ring))
+                    && !void_rings.iter().any(|ring| point_in_ring(p2, ring))
+            })
+            .map(|(pt, _)| *pt)
+            .collect();
+
+        // ── Add boundary ring vertices as hard constraints ────────────────────
+        for ring in &boundary_rings {
+            interior_pts.extend(ring.iter().copied());
+        }
+        // Add void boundary vertices too (they are surface break lines)
+        for ring in &void_rings {
+            interior_pts.extend(ring.iter().copied());
+        }
+
+        // ── Deduplicate to 1 mm grid ──────────────────────────────────────────
+        let mut seen: std::collections::HashSet<(i64, i64)> =
+            std::collections::HashSet::new();
+        interior_pts.retain(|p| {
+            let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64);
+            seen.insert(key)
+        });
+
+        if interior_pts.len() < 3 {
+            return CommandStep::Cancel;
+        }
+
+        // ── Delaunay triangulation ────────────────────────────────────────────
+        let del_pts: Vec<DelPoint> = interior_pts.iter()
+            .map(|p| DelPoint { x: p[0], y: p[1] })
+            .collect();
+        let result = triangulate(&del_pts);
+
+        if result.triangles.is_empty() {
+            return CommandStep::Cancel;
+        }
+
+        // ── Build Face3D entities, filtering by centroid ──────────────────────
+        let mut faces: Vec<EntityType> = Vec::new();
+        for tri in result.triangles.chunks(3) {
+            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+            let p0 = interior_pts[i0];
+            let p1 = interior_pts[i1];
+            let p2 = interior_pts[i2];
+
+            // Skip triangles whose centroid is outside boundary or inside a void
+            let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
+            let c2 = [cx, cy];
+
+            let inside_boundary = boundary_rings.iter().any(|r| point_in_ring(c2, r));
+            let inside_void = void_rings.iter().any(|r| point_in_ring(c2, r));
+
+            if !inside_boundary || inside_void {
+                continue;
+            }
+
+            // Apply max edge filter
+            if let Some(me) = max_edge {
+                let d01 = dist2d(p0, p1);
+                let d12 = dist2d(p1, p2);
+                let d20 = dist2d(p2, p0);
+                if d01 > me || d12 > me || d20 > me {
+                    continue;
+                }
+            }
+
+            let mut face = Face3D::triangle(
+                Vector3::new(p0[0], p0[1], p0[2]),
+                Vector3::new(p1[0], p1[1], p1[2]),
+                Vector3::new(p2[0], p2[1], p2[2]),
+            );
+            face.common.layer = "TIN".to_string();
+            faces.push(EntityType::Face3D(face));
+        }
+
+        if faces.is_empty() {
+            CommandStep::Cancel
+        } else {
+            CommandStep::CommitManyAndEnd(faces)
+        }
+    }
 }
 
 // ── TIN_CONTOUR ───────────────────────────────────────────────────────────────
-//
-// 1. Read all Face3D entities on the TIN layer.
-// 2. Find Z range, generate contour levels at a fixed 1-metre interval.
-// 3. For each triangle × level: compute the intersection segment.
-// 4. Write segments as 2-point LwPolyline entities on TIN_CONTOUR layer.
 
 fn cmd_tin_contour(host: &mut dyn HostApi) {
-    // Query Face3D entities on TIN layer
     let page = match host.query_entities(r#"{"type":"3DFACE","layer":"TIN","limit":50000}"#) {
         Ok(p) => p,
         Err(e) => {
@@ -188,7 +371,6 @@ fn cmd_tin_contour(host: &mut dyn HostApi) {
         return;
     }
 
-    // Collect triangles as [v0, v1, v2] arrays of [x,y,z]
     let mut tris: Vec<[[f64; 3]; 3]> = Vec::with_capacity(page.entities.len());
     let mut z_min = f64::MAX;
     let mut z_max = f64::MIN;
@@ -211,7 +393,6 @@ fn cmd_tin_contour(host: &mut dyn HostApi) {
         return;
     }
 
-    // 1-metre contour interval (simple fixed for now)
     let interval = 1.0_f64;
     let first_level = (z_min / interval).ceil() * interval;
     let last_level  = (z_max / interval).floor() * interval;
@@ -263,20 +444,11 @@ fn cmd_tin_contour(host: &mut dyn HostApi) {
 // ── TIN_CLEAR ─────────────────────────────────────────────────────────────────
 
 fn cmd_tin_clear(host: &mut dyn HostApi) {
-    // Erase all Face3D on TIN layer and all LwPolylines on TIN_CONTOUR layer
     host.begin_undo_group("TIN_CLEAR");
-
     let _ = host.run_command(CommandRequest::RunQuiet {
         line: "-LAYER;SET;0;;".to_string(),
     });
 
-    // Select everything on TIN and TIN_CONTOUR layers, then erase
-    let _ = host.run_command(CommandRequest::RunQuiet {
-        line: "ERASE;L;;".to_string(), // placeholder — real impl needs QSELECT
-    });
-
-    // Best-effort: use layer-based erase via table operation approach
-    // For now report what was found
     let tin_count = host
         .query_entities(r#"{"type":"3DFACE","layer":"TIN","limit":1}"#)
         .map(|p| p.count)
@@ -300,68 +472,57 @@ fn cmd_tin_clear(host: &mut dyn HostApi) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Collect 3D vertices from all entity types in the document that carry
-/// real Z data: POINT (spot heights), LINE, LWPOLYLINE, 3DFACE.
-/// Returns each unique XY location (1 mm grid) as [x, y, z].
-fn collect_survey_points(host: &mut dyn HostApi) -> (Vec<[f64; 3]>, [usize; 4]) {
-    let mut pts: Vec<[f64; 3]> = Vec::new();
-    // counts: [points, lines, lwpolylines, face3d]
-    let mut counts = [0usize; 4];
+/// Collect all 3D vertices from the document, returning (xyz, layer_name).
+fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
+    let mut pts: Vec<([f64; 3], String)> = Vec::new();
 
-    // ── POINT entities (spot heights) ────────────────────────────────────────
     query_all(host, "POINT", &mut |e| {
         if let EntityType::Point(p) = e {
-            pts.push([p.location.x, p.location.y, p.location.z]);
-            counts[0] += 1;
+            pts.push(([p.location.x, p.location.y, p.location.z], p.common.layer.clone()));
         }
     });
 
-    // ── LINE entities (pick up start + end Z) ────────────────────────────────
     query_all(host, "LINE", &mut |e| {
         if let EntityType::Line(l) = e {
-            // Only use lines that have real Z data (not flat 2D lines)
-            let z_range = (l.start.z - l.end.z).abs();
-            if l.start.z.abs() > 1e-6 || l.end.z.abs() > 1e-6 || z_range > 1e-6 {
-                pts.push([l.start.x, l.start.y, l.start.z]);
-                pts.push([l.end.x,   l.end.y,   l.end.z]);
-                counts[1] += 1;
+            let has_z = l.start.z.abs() > 1e-6 || l.end.z.abs() > 1e-6
+                || (l.start.z - l.end.z).abs() > 1e-6;
+            if has_z {
+                let layer = l.common.layer.clone();
+                pts.push(([l.start.x, l.start.y, l.start.z], layer.clone()));
+                pts.push(([l.end.x,   l.end.y,   l.end.z],   layer));
             }
         }
     });
 
-    // ── LWPOLYLINE entities (survey strings, breaklines) ─────────────────────
     query_all(host, "LWPOLYLINE", &mut |e| {
         if let EntityType::LwPolyline(pl) = e {
             let z = pl.elevation;
-            if z.abs() > 1e-6 || pl.vertices.iter().any(|_| true) {
-                for v in &pl.vertices {
-                    pts.push([v.location.x, v.location.y, z]);
-                }
-                if !pl.vertices.is_empty() { counts[2] += 1; }
+            let layer = pl.common.layer.clone();
+            for v in &pl.vertices {
+                pts.push(([v.location.x, v.location.y, z], layer.clone()));
             }
         }
     });
 
-    // ── 3DFACE entities (existing TIN or imported mesh) ──────────────────────
     query_all(host, "3DFACE", &mut |e| {
         if let EntityType::Face3D(f) = e {
-            pts.push([f.first_corner.x,  f.first_corner.y,  f.first_corner.z]);
-            pts.push([f.second_corner.x, f.second_corner.y, f.second_corner.z]);
-            pts.push([f.third_corner.x,  f.third_corner.y,  f.third_corner.z]);
-            counts[3] += 1;
+            let layer = f.common.layer.clone();
+            pts.push(([f.first_corner.x,  f.first_corner.y,  f.first_corner.z], layer.clone()));
+            pts.push(([f.second_corner.x, f.second_corner.y, f.second_corner.z], layer.clone()));
+            pts.push(([f.third_corner.x,  f.third_corner.y,  f.third_corner.z], layer.clone()));
         }
     });
 
     // Deduplicate XY to 1 mm grid
     let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
-    pts.retain(|p| {
+    pts.retain(|(p, _)| {
         let key = ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64);
         seen.insert(key)
     });
-    (pts, counts)
+    pts
 }
 
-/// Paginate through all entities of `type_name`, calling `cb` for each.
+/// Paginate through all entities of `type_name`.
 fn query_all(host: &mut dyn HostApi, type_name: &str, cb: &mut dyn FnMut(&EntityType)) {
     let mut offset = 0u64;
     loop {
@@ -380,8 +541,31 @@ fn query_all(host: &mut dyn HostApi, type_name: &str, cb: &mut dyn FnMut(&Entity
     }
 }
 
+/// Ray-casting point-in-polygon test. `ring` is a list of [x,y,z] vertices.
+fn point_in_ring(pt: [f64; 2], ring: &[[f64; 3]]) -> bool {
+    let (x, y) = (pt[0], pt[1]);
+    let n = ring.len();
+    if n < 3 { return false; }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (ring[i][0], ring[i][1]);
+        let (xj, yj) = (ring[j][0], ring[j][1]);
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist2d(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
 /// Intersect a triangle with a horizontal plane at Z=level.
-/// Returns the two endpoints of the intersection segment, or None.
 fn slice_triangle(tri: &[[f64; 3]; 3], level: f64) -> Option<([f64; 2], [f64; 2])> {
     let eps = 1e-9;
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(2);
@@ -389,19 +573,16 @@ fn slice_triangle(tri: &[[f64; 3]; 3], level: f64) -> Option<([f64; 2], [f64; 2]
     let edges = [(0, 1), (1, 2), (2, 0)];
     for (i, j) in edges {
         let (za, zb) = (tri[i][2], tri[j][2]);
-        // Check if the level crosses this edge
         if (za < level - eps && zb > level + eps) || (za > level + eps && zb < level - eps) {
             let t = (level - za) / (zb - za);
             let x = tri[i][0] + t * (tri[j][0] - tri[i][0]);
             let y = tri[i][1] + t * (tri[j][1] - tri[i][1]);
             pts.push([x, y]);
         } else if (za - level).abs() < eps {
-            // Vertex exactly on the plane
             pts.push([tri[i][0], tri[i][1]]);
         }
     }
 
-    // Deduplicate within 1 mm
     pts.dedup_by(|a, b| {
         (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3
     });
