@@ -121,41 +121,6 @@ impl SurfaceModule {
                         }),
                     ],
                 },
-                RibbonGroup {
-                    title: "Point Cloud",
-                    tools: vec![
-                        RibbonItem::LargeTool(ToolDef {
-                            id: "PC_LOAD_BTN",
-                            label: "Load Tiles",
-                            icon: IconKind::Glyph("⬛"),
-                            event: ModuleEvent::Command("PC_LOAD".to_string()),
-                        }),
-                        RibbonItem::LargeTool(ToolDef {
-                            id: "PC_DISPLAY_BTN",
-                            label: "Display Mode",
-                            icon: IconKind::Glyph("🎨"),
-                            event: ModuleEvent::Command("PC_DISPLAY".to_string()),
-                        }),
-                        RibbonItem::LargeTool(ToolDef {
-                            id: "PC_CLASS_BTN",
-                            label: "Snap Class",
-                            icon: IconKind::Glyph("⊙"),
-                            event: ModuleEvent::Command("PC_CLASS".to_string()),
-                        }),
-                        RibbonItem::LargeTool(ToolDef {
-                            id: "PC_SECTION_BTN",
-                            label: "Section",
-                            icon: IconKind::Glyph("⊟"),
-                            event: ModuleEvent::Command("PC_SECTION".to_string()),
-                        }),
-                        RibbonItem::LargeTool(ToolDef {
-                            id: "PC_CLEAR_BTN",
-                            label: "Clear Cloud",
-                            icon: IconKind::Glyph("✕"),
-                            event: ModuleEvent::Command("PC_CLEAR".to_string()),
-                        }),
-                    ],
-                },
             ],
         }
     }
@@ -200,26 +165,7 @@ impl BuiltinPlugin for SurfacePlugin {
         let _ = host.run_command(CommandRequest::RunQuiet {
             line: "-LAYER;COLOR;7;TIN_CONTOUR_LABEL;;".to_string(),
         });
-        // Point cloud layers
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;PC_POINTS;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;7;PC_POINTS;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;PC_TILES;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;9;PC_TILES;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;PC_SECTION;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;4;PC_SECTION;;".to_string(),
-        });
-        host.push_info("My Plugin loaded — TIN_BUILD / TIN_CONTOUR / PC_LOAD / PC_SECTION");
+        host.push_info("My Plugin loaded — TIN_BUILD / TIN_CONTOUR");
     }
 
     fn on_notification(&mut self, _cmd_id: Option<u64>, _n: HostNotification) {}
@@ -230,12 +176,6 @@ impl BuiltinPlugin for SurfacePlugin {
             "TIN_CONTOUR" => { cmd_tin_contour(host); true }
             "TIN_CLEAR"   => { cmd_tin_clear(host);   true }
             "TIN_LAYERS"  => { cmd_tin_layers(host);  true }
-            "PC_LOAD"    => { host.start_interactive(Box::new(PcLoadCommand::new()));    true }
-            "PC_DISPLAY" => { host.start_interactive(Box::new(PcDisplayCommand::new())); true }
-            "PC_CLASS"   => { host.start_interactive(Box::new(PcClassCommand::new()));   true }
-            "PC_SECTION" => { host.start_interactive(Box::new(PcSectionCommand::new())); true }
-            "PC_CLEAR"   => { cmd_pc_clear(host);    true }
-            "_PC_ERR"    => { PC_LAST_MSG.with(|m| host.push_error(&m.borrow())); true }
             _ => false,
         }
     }
@@ -1663,16 +1603,6 @@ impl InteractiveCommand for PcLoadCommand {
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
 
     fn modal_dialog(&self) -> Option<DialogDef> {
-        // Show native Windows folder picker on a fresh STA thread; fall back
-        // to empty string if the user cancels or if the dialog can't open.
-        let picked = std::thread::spawn(|| {
-            rfd::FileDialog::new()
-                .set_title("Select tile folder containing .las/.laz files")
-                .pick_folder()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default()
-        }).join().unwrap_or_default();
-
         Some(DialogDef::new("Load Point Cloud Tiles")
             .with_control(DialogControl::InfoText {
                 text: "Confirm the tile folder path and options, then click Load.".to_string(),
@@ -1681,7 +1611,7 @@ impl InteractiveCommand for PcLoadCommand {
             .with_control(DialogControl::Text {
                 id: "folder".to_string(),
                 label: "Tile folder path".to_string(),
-                default: picked,
+                default: String::new(),
             })
             .with_control(DialogControl::Number {
                 id: "cell_m".to_string(),

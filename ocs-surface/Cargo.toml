@@ -13,4 +13,3 @@ crate-type = ["cdylib"]
 ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio.git", rev = "fe7adfcef1475a785961500cdce7965ce2fb0a2a", features = ["host"] }
 spade = "2"
 las   = { version = "0.8", features = ["laz"] }
-rfd   = "0.14"
