@@ -626,10 +626,15 @@ impl InteractiveCommand for TinContourCommand {
                 label: "Label text height m".to_string(),
                 default: 0.3, min: Some(0.01), max: None, step: Some(0.1),
             })
-            .with_control(DialogControl::Checkbox {
-                id: "smooth".to_string(),
-                label: "Smooth contours (Chaikin × 3)".to_string(),
-                default: true,
+            .with_control(DialogControl::Number {
+                id: "smooth_iter".to_string(),
+                label: "Smooth passes (Chaikin, 0 = off)".to_string(),
+                default: 2.0, min: Some(0.0), max: Some(5.0), step: Some(1.0),
+            })
+            .with_control(DialogControl::Number {
+                id: "simplify_tol".to_string(),
+                label: "Simplify tolerance m (keeps turns only, 0 = off)".to_string(),
+                default: 0.05, min: Some(0.0), max: None, step: Some(0.01),
             })
             .submit_label("Generate Contours"))
     }
@@ -661,9 +666,13 @@ impl InteractiveCommand for TinContourCommand {
             Some(DialogValue::Number(v)) if *v > 0.0 => *v,
             _ => 0.3,
         };
-        let smooth = match values.get("smooth") {
-            Some(DialogValue::Bool(b)) => *b,
-            _ => true,
+        let smooth_iter = match values.get("smooth_iter") {
+            Some(DialogValue::Number(v)) if *v >= 1.0 => v.round() as usize,
+            _ => 0,
+        };
+        let simplify_tol = match values.get("simplify_tol") {
+            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
+            _ => 0.0,
         };
 
         let eps = 1e-9;
@@ -688,14 +697,17 @@ impl InteractiveCommand for TinContourCommand {
                 let chains = chain_segments(segs);
                 for raw_chain in &chains {
                     if raw_chain.len() < 2 { continue; }
-                    let chain_owned;
-                    let chain: &Vec<[f64;2]> = if smooth {
-                        chain_owned = smooth_chain(raw_chain, 3);
-                        &chain_owned
+                    let smoothed = if smooth_iter > 0 {
+                        smooth_chain(raw_chain, smooth_iter)
                     } else {
-                        chain_owned = raw_chain.clone();
-                        &chain_owned
+                        raw_chain.clone()
                     };
+                    let chain_owned = if simplify_tol > 0.0 {
+                        simplify_chain(&smoothed, simplify_tol)
+                    } else {
+                        smoothed
+                    };
+                    let chain = &chain_owned;
 
                     if is_major && label_every.is_some() {
                         let every = label_every.unwrap();
@@ -973,6 +985,50 @@ fn smooth_chain(pts: &[[f64; 2]], iterations: usize) -> Vec<[f64; 2]> {
     }
 
     v
+}
+
+/// Douglas-Peucker recursive simplification (open chain).
+fn dp_simplify(pts: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
+    let n = pts.len();
+    if n <= 2 { return pts.to_vec(); }
+    let (ax, ay) = (pts[0][0], pts[0][1]);
+    let (bx, by) = (pts[n-1][0], pts[n-1][1]);
+    let dx = bx - ax; let dy = by - ay;
+    let line_len = (dx*dx + dy*dy).sqrt();
+    let mut max_dist = 0.0_f64;
+    let mut max_idx = 1;
+    for (i, p) in pts[1..n-1].iter().enumerate() {
+        let d = if line_len < 1e-10 {
+            (p[0]-ax).hypot(p[1]-ay)
+        } else {
+            ((dy*(p[0]-ax) - dx*(p[1]-ay)) / line_len).abs()
+        };
+        if d > max_dist { max_dist = d; max_idx = i + 1; }
+    }
+    if max_dist > tol {
+        let mut left = dp_simplify(&pts[..=max_idx], tol);
+        let right = dp_simplify(&pts[max_idx..], tol);
+        left.pop();
+        left.extend_from_slice(&right);
+        left
+    } else {
+        vec![pts[0], pts[n-1]]
+    }
+}
+
+/// Simplify a chain (open or closed) using Douglas-Peucker.
+fn simplify_chain(pts: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
+    let n = pts.len();
+    if n <= 2 || tol <= 0.0 { return pts.to_vec(); }
+    let closed = (pts[0][0]-pts[n-1][0]).hypot(pts[0][1]-pts[n-1][1]) < 1e-6;
+    if closed && n > 3 {
+        // Strip the closing duplicate, simplify as open, re-close
+        let mut result = dp_simplify(&pts[..n-1], tol);
+        if result.len() >= 2 { let first = result[0]; result.push(first); }
+        result
+    } else {
+        dp_simplify(pts, tol)
+    }
 }
 
 /// Stitch a flat list of unordered contour segments into continuous polyline chains.
