@@ -247,13 +247,13 @@ fn ensure_surface_layers(host: &mut dyn HostApi, surface_name: &str) {
 /// Style index → (tin_on, cont_on, label_on, outline_on)
 fn style_layers(idx: usize) -> (bool, bool, bool, bool) {
     match idx {
-        0 => (true,  true,  true,  false), // Triangles + Contours + Labels
-        1 => (true,  false, false, false), // Triangles only
-        2 => (false, true,  true,  false), // Contours with labels
-        3 => (false, true,  false, false), // Contours only
+        0 => (true,  true,  true,  true),  // Triangles + Contours + Labels + Outline
+        1 => (true,  false, false, true),  // Triangles + Outline
+        2 => (false, true,  true,  true),  // Contours + Labels + Outline
+        3 => (false, true,  false, true),  // Contours + Outline
         4 => (false, false, false, true),  // Outline only
         5 => (false, false, false, false), // Do not display
-        _ => (true,  true,  true,  false),
+        _ => (true,  true,  true,  true),
     }
 }
 
@@ -1272,6 +1272,7 @@ fn cmd_tin_style(host: &mut dyn HostApi) {
     host.start_interactive(Box::new(TinStyleCommand {
         surfaces: surfaces.iter().map(|(_, n)| n.clone()).collect(),
         first_style,
+        applied: false,
     }));
     // Result is applied in cmd_tin_style_apply via Dispatch("_TIN_STYLE_APPLY")
 }
@@ -1397,6 +1398,7 @@ fn cmd_tin_style_apply(host: &mut dyn HostApi) {
 struct TinStyleCommand {
     surfaces: Vec<String>,
     first_style: usize,
+    applied: bool,
 }
 
 impl InteractiveCommand for TinStyleCommand {
@@ -1437,6 +1439,9 @@ impl InteractiveCommand for TinStyleCommand {
     }
 
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        if self.applied {
+            return CommandStep::Done;
+        }
         let values = match response {
             DialogResponse::Cancelled => return CommandStep::Cancel,
             DialogResponse::Submitted(v) => v,
@@ -1459,6 +1464,7 @@ impl InteractiveCommand for TinStyleCommand {
         };
         let name = self.surfaces.get(surface_idx).cloned().unwrap_or_default();
         TIN_STYLE_RESULT.with(|r| *r.borrow_mut() = Some((name, style_idx, minor_interval, major_every)));
+        self.applied = true;
         CommandStep::Dispatch("_TIN_STYLE_APPLY".to_string())
     }
 }
