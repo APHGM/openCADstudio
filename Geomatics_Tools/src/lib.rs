@@ -698,22 +698,38 @@ std::thread_local! {
 
 fn cmd_tin_post(host: &mut dyn HostApi) {
     let data = TIN_POST_DATA.with(|d| d.borrow_mut().take());
-    let Some(TinPostData { surface_name, faces, outline_rings, z_min: _, z_max: _ }) = data else {
+    let Some(TinPostData { surface_name: requested_name, faces, outline_rings, z_min: _, z_max: _ }) = data else {
         host.push_error("_TIN_POST: no pending TIN data");
         return;
     };
 
+    // ── Determine final surface name ──────────────────────────────────────────
+    // Each TIN_BUILD always creates a NEW surface — never overwrites an existing
+    // one. If DTM already exists, use DTM-1, DTM-2, etc.
+    let existing = find_tin_surfaces(host);
+    let existing_names: std::collections::HashSet<String> =
+        existing.iter().map(|(_, n)| n.clone()).collect();
+
+    let surface_name = if !existing_names.contains(&requested_name) {
+        requested_name.clone()
+    } else {
+        let base = &requested_name;
+        let mut chosen = format!("{base}-1");
+        let mut idx = 2u32;
+        while existing_names.contains(&chosen) {
+            chosen = format!("{base}-{idx}");
+            idx += 1;
+        }
+        chosen
+    };
+
     let block_name = format!("GEOTINSRF_{surface_name}");
-    host.push_info(&format!("_TIN_POST: building surface '{surface_name}' ({} faces)", faces.len()));
-
-    // Remove old block if rebuilding
-    let _ = host.table_operation(TableOperation::BlockDelete { name: block_name.clone() });
-
-    // Also remove old INSERT(s) for this surface from the drawing
-    let old_surfaces = find_tin_surfaces(host);
-    for (h, n) in &old_surfaces {
-        if n == &surface_name { host.remove_entity(*h); }
+    if surface_name != requested_name {
+        host.push_info(&format!(
+            "_TIN_POST: '{requested_name}' already exists — creating '{surface_name}'"
+        ));
     }
+    host.push_info(&format!("_TIN_POST: building surface '{surface_name}' ({} faces)", faces.len()));
 
     host.begin_undo_group(&format!("TIN Build {surface_name}"));
 
