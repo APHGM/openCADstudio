@@ -197,7 +197,8 @@ impl BuiltinPlugin for SurfacePlugin {
             "_TIN_EXPORT_APPLY"   => { cmd_tin_export_apply(host);  true }
             "TIN_EXPLODE"         => { cmd_tin_explode(host);       true }
             "_TIN_EXPLODE_APPLY"  => { cmd_tin_explode_apply(host); true }
-            "TIN_CLEAR"           => { cmd_tin_clear(host);         true }
+            "TIN_CLEAR"           => { cmd_tin_clear(host);        true }
+            "_TIN_CLEAR_APPLY"    => { cmd_tin_clear_apply(host); true }
             "TIN_LAYERS"          => { cmd_tin_layers(host);        true }
             "GEO_LOCATION"        => { cmd_geo_location(host);      true }
             "GEO_BASEMAP"         => { cmd_geo_basemap(host);       true }
@@ -400,12 +401,29 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
     let breaklines = collect_breaklines(host);
     host.push_info(&format!("TIN_BUILD: {} breakline segments", breaklines.len()));
 
-    // ── Step 4: launch interactive command with dialog ────────────────────────
+    // ── Step 4: compute next available surface name, then show dialog ────────
+    let existing_names: std::collections::HashSet<String> =
+        find_tin_surfaces(host).into_iter().map(|(_, n)| n).collect();
+    let default_name = {
+        let base = "DTM".to_string();
+        if !existing_names.contains(&base) {
+            base
+        } else {
+            let mut idx = 1u32;
+            loop {
+                let candidate = format!("DTM-{idx}");
+                if !existing_names.contains(&candidate) { break candidate; }
+                idx += 1;
+            }
+        }
+    };
+
     let cmd = TinBuildCommand {
         poly_layers,
         polys_by_layer,
         all_pts,
         breaklines,
+        default_name,
         applied: false,
     };
     host.start_interactive(Box::new(cmd));
@@ -418,6 +436,7 @@ struct TinBuildCommand {
     polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>>,
     all_pts: Vec<([f64; 3], String)>,
     breaklines: Vec<Vec<[f64; 3]>>,
+    default_name: String,
     applied: bool,
 }
 
@@ -464,7 +483,7 @@ impl InteractiveCommand for TinBuildCommand {
                 .with_control(DialogControl::Text {
                     id: "surface_name".to_string(),
                     label: "Surface name (used for layer prefix)".to_string(),
-                    default: "DTM".to_string(),
+                    default: self.default_name.clone(),
                 })
                 .with_control(DialogControl::Text {
                     id: "landxml_path".to_string(),
@@ -1252,29 +1271,63 @@ fn cmd_tin_clear(host: &mut dyn HostApi) {
         return;
     }
     TIN_CLEAR_TARGETS.with(|t| t.borrow_mut().clear());
-    host.start_interactive(Box::new(TinClearCommand { surfaces: surfaces.clone() }));
+    host.start_interactive(Box::new(TinClearCommand { surfaces, applied: false }));
+}
 
-    let targets = TIN_CLEAR_TARGETS.with(|t| t.borrow().clone());
+fn cmd_tin_clear_apply(host: &mut dyn HostApi) {
+    let targets = TIN_CLEAR_TARGETS.with(|t| t.borrow_mut().drain(..).collect::<Vec<_>>());
     if targets.is_empty() { return; }
 
     host.begin_undo_group("TIN_CLEAR");
-    // Re-scan to get current handles (they may differ if doc changed)
     let current_surfaces = find_tin_surfaces(host);
+
     for name in &targets {
         let block_name = format!("GEOTINSRF_{name}");
-        // Delete INSERT entities for this surface
+
+        // Remove INSERT(s) first (block delete fails while INSERT references exist)
         for (h, n) in &current_surfaces {
             if n == name { host.remove_entity(*h); }
         }
-        // Delete block definition
-        let _ = host.table_operation(TableOperation::BlockDelete { name: block_name.clone() });
-        host.push_info(&format!("TIN_CLEAR: removed surface '{name}' (block {block_name})"));
+
+        // Remove contour/outline/label entities from all sub-layers
+        let sub_layers = [
+            format!("{name}-CONTOUR-MINOR"),
+            format!("{name}-CONTOUR-MAJOR"),
+            format!("{name}-CONTOUR-LABEL"),
+            format!("{name}-OUTLINE"),
+            format!("{name}-TIN-EXPLODED"),
+        ];
+        for lname in &sub_layers {
+            let mut off = 0u64;
+            loop {
+                let q = format!(r#"{{"layer":"{lname}","limit":500,"offset":{off}}}"#);
+                let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+                for e in &page.entities {
+                    let h = match e {
+                        EntityType::LwPolyline(p) => p.common.handle,
+                        EntityType::Face3D(f)     => f.common.handle,
+                        EntityType::Text(t)       => t.common.handle,
+                        EntityType::Line(l)       => l.common.handle,
+                        _                         => continue,
+                    };
+                    host.remove_entity(h);
+                }
+                match page.next_offset { Some(n) => off = n, None => break }
+            }
+        }
+
+        // Now delete the block
+        match host.table_operation(TableOperation::BlockDelete { name: block_name.clone() }) {
+            Ok(_) => host.push_info(&format!("TIN_CLEAR: removed surface '{name}'")),
+            Err(e) => host.push_error(&format!("TIN_CLEAR: could not delete block '{block_name}': {e}")),
+        }
     }
     host.end_undo_group();
 }
 
 struct TinClearCommand {
     surfaces: Vec<(ocs_plugin_api::host::document::Handle, String)>,
+    applied: bool,
 }
 
 impl InteractiveCommand for TinClearCommand {
@@ -1282,6 +1335,7 @@ impl InteractiveCommand for TinClearCommand {
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
 
     fn modal_dialog(&self) -> Option<DialogDef> {
+        if self.applied { return None; }
         let mut opts: Vec<String> = vec!["-- All surfaces --".to_string()];
         opts.extend(self.surfaces.iter().map(|(_, n)| n.clone()));
         Some(DialogDef::new("Clear TIN Surface")
@@ -1295,6 +1349,7 @@ impl InteractiveCommand for TinClearCommand {
     }
 
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        if self.applied { return CommandStep::Done; }
         let values = match response {
             DialogResponse::Cancelled => return CommandStep::Cancel,
             DialogResponse::Submitted(v) => v,
@@ -1303,7 +1358,6 @@ impl InteractiveCommand for TinClearCommand {
             Some(DialogValue::Choice { index, .. }) => *index,
             _ => 0,
         };
-        // Store which surfaces to clear: index 0 = all, else specific
         TIN_CLEAR_TARGETS.with(|t| {
             *t.borrow_mut() = if idx == 0 {
                 self.surfaces.iter().map(|(_, n)| n.clone()).collect()
@@ -1311,7 +1365,8 @@ impl InteractiveCommand for TinClearCommand {
                 vec![self.surfaces[idx - 1].1.clone()]
             };
         });
-        CommandStep::Done
+        self.applied = true;
+        CommandStep::Dispatch("_TIN_CLEAR_APPLY".to_string())
     }
 }
 
