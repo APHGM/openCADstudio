@@ -214,9 +214,19 @@ ocs_plugin_api::export_plugin!(SurfacePlugin);
 //   4. On OK: clip interior points to boundary polygon, exclude void polygons,
 //      Delaunay-triangulate, write 3DFACEs on layer TIN.
 
+/// Returns true if `layer` is a generated surface sub-layer that must be
+/// excluded from TIN_BUILD's polygon scan and vertex/breakline collection.
+/// Matches layers ending in -TIN, -OUTLINE, -CONTOUR-MINOR, -CONTOUR-MAJOR,
+/// -CONTOUR-LABEL, or the legacy flat names TIN / TIN_CONTOUR / TIN_OUTLINE.
+fn is_surface_sublayer(layer: &str) -> bool {
+    layer == "TIN" || layer == "TIN_CONTOUR" || layer == "TIN_OUTLINE"
+        || layer.ends_with("-TIN")
+        || layer.ends_with("-OUTLINE")
+        || layer.contains("-CONTOUR-")
+}
+
 fn ensure_surface_layers(host: &mut dyn HostApi, surface_name: &str) {
-    // Layers are auto-created when entities are added on them.
-    // This function only sets colors on those layers.
+    // Create the layer then set its colour. Using \n as the OCS argument separator.
     for (suffix, color) in &[
         ("-TIN",              "3"),
         ("-CONTOUR-MINOR",    "8"),
@@ -225,6 +235,9 @@ fn ensure_surface_layers(host: &mut dyn HostApi, surface_name: &str) {
         ("-OUTLINE",          "4"),
     ] {
         let lname = format!("{surface_name}{suffix}");
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: format!("-LAYER\nNEW\n{lname}\n\n"),
+        });
         let _ = host.run_command(CommandRequest::RunQuiet {
             line: format!("-LAYER\nCOLOR\n{color}\n{lname}\n\n"),
         });
@@ -342,7 +355,7 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
                     _ => (None, None),
                 };
                 if let (Some(layer), Some(ring)) = (layer_opt, ring_opt) {
-                    if layer != "TIN" && layer != "TIN_CONTOUR" {
+                    if !is_surface_sublayer(&layer) {
                         poly_layer_set.insert(layer.clone());
                         polys_by_layer.entry(layer).or_default().push(ring);
                     }
@@ -530,13 +543,13 @@ impl InteractiveCommand for TinBuildCommand {
         };
 
         let mut exclude_layers: std::collections::HashSet<String> = std::collections::HashSet::new();
-        exclude_layers.insert("TIN".to_string());
-        exclude_layers.insert("TIN_CONTOUR".to_string());
         if !entire_file { exclude_layers.insert(poly_layer.clone()); }
         if let Some(ref vl) = void_layer_opt { exclude_layers.insert(vl.clone()); }
 
         for (pt, layer) in &self.all_pts {
-            if !exclude_layers.contains(layer) {
+            // Always exclude surface sub-layers (TIN faces, contours, outlines)
+            // to prevent re-triangulating already-triangulated data
+            if !exclude_layers.contains(layer) && !is_surface_sublayer(layer) {
                 ins_pt(&mut cdt, &mut xy_map, *pt);
             }
         }
@@ -743,6 +756,9 @@ fn cmd_tin_post(host: &mut dyn HostApi) {
     host.write_record(ins_handle, rec);
 
     host.end_undo_group();
+
+    // Pre-create all 5 sub-layers so -LAYER ON/OFF never fails on a missing layer
+    ensure_surface_layers(host, &surface_name);
 
     host.push_info(&format!(
         "_TIN_POST: surface '{surface_name}' created — {} triangles. Use TIN_STYLE to add contours.",
@@ -1457,7 +1473,9 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
 
     query_all(host, "POINT", &mut |e| {
         if let EntityType::Point(p) = e {
-            pts.push(([p.location.x, p.location.y, p.location.z], p.common.layer.clone()));
+            if !is_surface_sublayer(&p.common.layer) {
+                pts.push(([p.location.x, p.location.y, p.location.z], p.common.layer.clone()));
+            }
         }
     });
 
@@ -1466,9 +1484,9 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
     query_all(host, "LINE", &mut |e| {
         if let EntityType::Line(l) = e {
             let layer = l.common.layer.clone();
+            if is_surface_sublayer(&layer) { return; }
             pts.push(([l.start.x, l.start.y, l.start.z], layer.clone()));
             pts.push(([l.end.x,   l.end.y,   l.end.z],   layer.clone()));
-            // Densify long line segments to constrain the mesh (approximate CDT)
             densify_segment(l.start.x, l.start.y, l.start.z,
                             l.end.x,   l.end.y,   l.end.z,
                             0.5, &layer, &mut pts);
@@ -1477,8 +1495,9 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
 
     query_all(host, "LWPOLYLINE", &mut |e| {
         if let EntityType::LwPolyline(pl) = e {
-            let z = pl.elevation;
             let layer = pl.common.layer.clone();
+            if is_surface_sublayer(&layer) { return; }
+            let z = pl.elevation;
             let verts: Vec<_> = pl.vertices.iter()
                 .map(|v| [v.location.x, v.location.y, z])
                 .collect();
@@ -1504,6 +1523,7 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
             ),
             _ => return,
         };
+        if is_surface_sublayer(&layer) { return; }
         for w in verts.windows(2) {
             pts.push((w[0], layer.clone()));
             densify_segment(w[0][0], w[0][1], w[0][2],
@@ -1513,14 +1533,8 @@ fn collect_all_3d_points(host: &mut dyn HostApi) -> Vec<([f64; 3], String)> {
         if let Some(last) = verts.last() { pts.push((*last, layer)); }
     });
 
-    query_all(host, "3DFACE", &mut |e| {
-        if let EntityType::Face3D(f) = e {
-            let layer = f.common.layer.clone();
-            pts.push(([f.first_corner.x,  f.first_corner.y,  f.first_corner.z], layer.clone()));
-            pts.push(([f.second_corner.x, f.second_corner.y, f.second_corner.z], layer.clone()));
-            pts.push(([f.third_corner.x,  f.third_corner.y,  f.third_corner.z], layer.clone()));
-        }
-    });
+    // Skip 3DFACEs entirely — they are triangulated output, not survey input
+    // (and they're inside blocks now, so they won't appear in a flat query anyway)
 
     // Deduplicate XY to 1 mm grid
     let mut seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
@@ -1537,6 +1551,7 @@ fn collect_breaklines(host: &mut dyn HostApi) -> Vec<Vec<[f64; 3]>> {
 
     query_all(host, "LINE", &mut |e| {
         if let EntityType::Line(l) = e {
+            if is_surface_sublayer(&l.common.layer) { return; }
             blines.push(vec![
                 [l.start.x, l.start.y, l.start.z],
                 [l.end.x,   l.end.y,   l.end.z],
@@ -1546,6 +1561,7 @@ fn collect_breaklines(host: &mut dyn HostApi) -> Vec<Vec<[f64; 3]>> {
 
     query_all(host, "LWPOLYLINE", &mut |e| {
         if let EntityType::LwPolyline(pl) = e {
+            if is_surface_sublayer(&pl.common.layer) { return; }
             let z = pl.elevation;
             let pts: Vec<[f64; 3]> = pl.vertices.iter()
                 .map(|v| [v.location.x, v.location.y, z])
@@ -1555,13 +1571,18 @@ fn collect_breaklines(host: &mut dyn HostApi) -> Vec<Vec<[f64; 3]>> {
     });
 
     query_all(host, "POLYLINE", &mut |e| {
-        let pts: Vec<[f64; 3]> = match e {
-            EntityType::Polyline(pl) =>
+        let (layer, pts): (String, Vec<[f64; 3]>) = match e {
+            EntityType::Polyline(pl) => (
+                pl.common.layer.clone(),
                 pl.vertices.iter().map(|v| [v.location.x, v.location.y, v.location.z]).collect(),
-            EntityType::Polyline3D(pl) =>
+            ),
+            EntityType::Polyline3D(pl) => (
+                pl.common.layer.clone(),
                 pl.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect(),
+            ),
             _ => return,
         };
+        if is_surface_sublayer(&layer) { return; }
         if pts.len() >= 2 { blines.push(pts); }
     });
 
@@ -1569,6 +1590,7 @@ fn collect_breaklines(host: &mut dyn HostApi) -> Vec<Vec<[f64; 3]>> {
     // type filter may not match POLYLINE3D entities in all OCS versions.
     query_all(host, "POLYLINE3D", &mut |e| {
         if let EntityType::Polyline3D(pl) = e {
+            if is_surface_sublayer(&pl.common.layer) { return; }
             let pts: Vec<[f64; 3]> = pl.vertices.iter()
                 .map(|v| [v.position.x, v.position.y, v.position.z])
                 .collect();
