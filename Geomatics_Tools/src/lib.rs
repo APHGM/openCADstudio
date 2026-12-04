@@ -68,18 +68,6 @@ impl Default for PcState {
 std::thread_local! {
     static PC: std::cell::RefCell<PcState> = std::cell::RefCell::new(PcState::default());
     static PC_LAST_MSG: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
-    // Result of TIN_BUILD dialog, consumed by cmd_tin_build after start_interactive returns.
-    static TIN_BUILD_RESULT: std::cell::RefCell<Option<TinBuildResult>> =
-        std::cell::RefCell::new(None);
-}
-
-struct TinBuildResult {
-    surface_name: String,
-    entities: Vec<EntityType>,
-    tin_pts: Vec<[f64; 3]>,
-    tin_tris: Vec<[usize; 3]>,
-    landxml_path: Option<String>,
-    initial_style: usize,
 }
 
 // ── Manifest ──────────────────────────────────────────────────────────────────
@@ -199,6 +187,7 @@ impl BuiltinPlugin for SurfacePlugin {
     fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {
         match cmd {
             "TIN_BUILD"    => { cmd_tin_build(host);    true }
+            "TIN_BTEST"    => { cmd_tin_btest(host);    true }
             "TIN_STYLE"    => { cmd_tin_style(host);    true }
             "TIN_CONTOUR"  => { cmd_tin_contour(host);  true }
             "TIN_CLEAR"    => { cmd_tin_clear(host);    true }
@@ -392,86 +381,13 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
     host.push_info(&format!("TIN_BUILD: {} breakline segments", breaklines.len()));
 
     // ── Step 4: launch interactive command with dialog ────────────────────────
-    // Default surface name from boundary layer name or "DTM"
-    let default_name = poly_layers.first().cloned().unwrap_or_else(|| "DTM".to_string());
     let cmd = TinBuildCommand {
         poly_layers,
         polys_by_layer,
         all_pts,
         breaklines,
-        surface_name_default: default_name,
     };
-    TIN_BUILD_RESULT.with(|r| *r.borrow_mut() = None);
     host.start_interactive(Box::new(cmd));
-
-    // ── Step 5: post-processing after dialog completes ───────────────────────
-    // start_interactive blocks; on return we can use host again.
-    let result = TIN_BUILD_RESULT.with(|r| r.borrow_mut().take());
-    let Some(result) = result else {
-        host.push_info("TIN_BUILD: cancelled (dialog dismissed or no triangles passed filters).");
-        return;
-    };
-
-    let surface_name = &result.surface_name;
-    let block_name = format!("GEOTINSRF_{surface_name}");
-
-    // Remove old surface with same name if it exists
-    let existing: Vec<_> = find_tin_surfaces(host).into_iter()
-        .filter(|(_, n)| n == surface_name).collect();
-    for (h, _) in existing {
-        host.remove_entity(h);
-    }
-    let _ = host.table_operation(TableOperation::BlockDelete { name: block_name.clone() });
-
-    // Create sub-layers
-    ensure_surface_layers(host, surface_name);
-
-    // Create empty block
-    if let Err(e) = host.table_operation(TableOperation::BlockCreate {
-        name: block_name.clone(),
-        entities: vec![],
-        base_point: [0.0, 0.0, 0.0],
-        erase_originals: false,
-        description: Some(format!("TIN surface: {surface_name}")),
-    }) {
-        host.push_error(&format!("TIN_BUILD: failed to create block {block_name}: {e}"));
-        return;
-    }
-
-    // Add all computed entities to the block
-    let count = result.entities.len();
-    for entity in result.entities {
-        let _ = host.table_operation(TableOperation::BlockEntityAdd {
-            block: block_name.clone(),
-            entity,
-        });
-    }
-
-    // Insert the block at world origin
-    let mut ins = Insert::new(block_name.clone(), Vector3::new(0.0, 0.0, 0.0));
-    ins.common.layer = "0".to_string();
-    let ins_handle = host.add_entity(EntityType::Insert(ins));
-
-    // Write XDATA to identify this as a TIN surface INSERT
-    let mut rec = ExtendedDataRecord::new("TINSURFACE");
-    rec.values.push(XDataValue::String(surface_name.clone()));
-    rec.values.push(XDataValue::Integer16(result.initial_style as i16));
-    host.write_record(ins_handle, rec);
-
-    // Apply initial display style
-    apply_tin_style(host, surface_name, result.initial_style);
-
-    // LandXML export
-    if let Some(path) = result.landxml_path {
-        match write_landxml(&path, &result.tin_pts, &result.tin_tris, surface_name) {
-            Ok(()) => host.push_info(&format!("TIN_BUILD: LandXML exported to {path}")),
-            Err(e) => host.push_error(&format!("TIN_BUILD: LandXML export failed: {e}")),
-        }
-    }
-
-    host.push_info(&format!(
-        "TIN_BUILD: surface '{surface_name}' built ({count} entities in block {block_name})"
-    ));
 }
 
 // ── TinBuildCommand ───────────────────────────────────────────────────────────
@@ -481,8 +397,8 @@ struct TinBuildCommand {
     polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>>,
     all_pts: Vec<([f64; 3], String)>,
     breaklines: Vec<Vec<[f64; 3]>>,
-    surface_name_default: String,
 }
+
 
 impl InteractiveCommand for TinBuildCommand {
     fn prompt(&self) -> String {
@@ -502,11 +418,6 @@ impl InteractiveCommand for TinBuildCommand {
 
         Some(
             DialogDef::new("Build TIN Surface")
-                .with_control(DialogControl::Text {
-                    id: "surface_name".to_string(),
-                    label: "Surface name".to_string(),
-                    default: self.surface_name_default.clone(),
-                })
                 .with_control(DialogControl::Choice {
                     id: "poly_layer".to_string(),
                     label: "Boundary Layer".to_string(),
@@ -543,12 +454,6 @@ impl InteractiveCommand for TinBuildCommand {
                     max: None,
                     step: Some(1.0),
                 })
-                .with_control(DialogControl::Choice {
-                    id: "initial_style".to_string(),
-                    label: "Display style".to_string(),
-                    options: STYLE_NAMES.iter().map(|s| s.to_string()).collect(),
-                    default_index: 0,
-                })
                 .with_control(DialogControl::Text {
                     id: "landxml_path".to_string(),
                     label: "Export LandXML path (leave blank to skip)".to_string(),
@@ -565,11 +470,6 @@ impl InteractiveCommand for TinBuildCommand {
         };
 
         // ── Parse dialog values ───────────────────────────────────────────────
-        let surface_name = match values.get("surface_name") {
-            Some(DialogValue::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
-            _ => self.surface_name_default.clone(),
-        };
-
         let poly_layer_choice = match values.get("poly_layer") {
             Some(DialogValue::Choice { index, text }) => (*index, text.clone()),
             _ => (0, String::new()),
@@ -595,11 +495,6 @@ impl InteractiveCommand for TinBuildCommand {
         let major_every: usize = match values.get("major_every") {
             Some(DialogValue::Number(v)) if *v >= 1.0 => v.round() as usize,
             _ => 5,
-        };
-
-        let initial_style: usize = match values.get("initial_style") {
-            Some(DialogValue::Choice { index, .. }) => *index,
-            _ => 0,
         };
 
         let landxml_path: Option<String> = match values.get("landxml_path") {
@@ -713,7 +608,6 @@ impl InteractiveCommand for TinBuildCommand {
         }
 
         // ── Build Face3D entities ─────────────────────────────────────────────
-        let tin_layer = format!("{surface_name}-TIN");
         let mut tin_pts: Vec<[f64; 3]> = Vec::new();
         let mut tin_tris: Vec<[usize; 3]> = Vec::new();
         let mut tris_for_contour: Vec<[[f64; 3]; 3]> = Vec::new();
@@ -751,17 +645,16 @@ impl InteractiveCommand for TinBuildCommand {
                 Vector3::new(p1[0], p1[1], p1[2]),
                 Vector3::new(p2[0], p2[1], p2[2]),
             );
-            face_e.common.layer = tin_layer.clone();
+            face_e.common.layer = "TIN".to_string();
             entities.push(EntityType::Face3D(face_e));
         }
 
         // ── Outline from boundary rings ───────────────────────────────────────
         if !entire_file {
-            let outline_layer = format!("{surface_name}-OUTLINE");
             for ring in &boundary_rings {
                 if ring.len() < 3 { continue; }
                 let mut pl = LwPolyline::new();
-                pl.common.layer = outline_layer.clone();
+                pl.common.layer = "TIN_OUTLINE".to_string();
                 pl.is_closed = true;
                 pl.vertices = ring.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
                 entities.push(EntityType::LwPolyline(pl));
@@ -770,9 +663,6 @@ impl InteractiveCommand for TinBuildCommand {
 
         // ── Contours ─────────────────────────────────────────────────────────
         if minor_interval > 0.0 && z_min < z_max {
-            let minor_layer = format!("{surface_name}-CONTOUR-MINOR");
-            let major_layer = format!("{surface_name}-CONTOUR-MAJOR");
-            let label_layer = format!("{surface_name}-CONTOUR-LABEL");
             let eps = 1e-9;
             let first_level = (z_min / minor_interval).ceil() * minor_interval;
             let last_level  = (z_max / minor_interval).floor() * minor_interval;
@@ -780,7 +670,7 @@ impl InteractiveCommand for TinBuildCommand {
             let mut level_idx = 0usize;
             while level <= last_level + eps {
                 let is_major = level_idx % major_every == 0;
-                let layer = if is_major { &major_layer } else { &minor_layer };
+                let layer = if is_major { "TIN_CONTOUR_MAJOR" } else { "TIN_CONTOUR_MINOR" };
                 let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
                 for tri in &tris_for_contour {
                     if let Some((a, b)) = slice_triangle(tri, level) { segs.push((a, b)); }
@@ -793,19 +683,19 @@ impl InteractiveCommand for TinBuildCommand {
                                 &chain, level, 20.0, 0.3, 0
                             );
                             let mut pl = LwPolyline::new();
-                            pl.common.layer = layer.clone();
+                            pl.common.layer = layer.to_string();
                             pl.elevation = level;
                             pl.vertices = chain.iter()
                                 .map(|p| LwVertex::from_coords(p[0], p[1])).collect();
                             entities.push(EntityType::LwPolyline(pl));
                             for txt in texts {
                                 let mut t = txt;
-                                t.common.layer = label_layer.clone();
+                                t.common.layer = "TIN_CONTOUR_LABEL".to_string();
                                 entities.push(EntityType::Text(t));
                             }
                         } else {
                             let mut pl = LwPolyline::new();
-                            pl.common.layer = layer.clone();
+                            pl.common.layer = layer.to_string();
                             pl.elevation = level;
                             pl.vertices = chain.iter()
                                 .map(|p| LwVertex::from_coords(p[0], p[1])).collect();
@@ -822,19 +712,12 @@ impl InteractiveCommand for TinBuildCommand {
             return CommandStep::Cancel;
         }
 
-        // Store result for cmd_tin_build to consume after start_interactive returns
-        TIN_BUILD_RESULT.with(|r| {
-            *r.borrow_mut() = Some(TinBuildResult {
-                surface_name,
-                entities,
-                tin_pts,
-                tin_tris,
-                landxml_path,
-                initial_style,
-            });
-        });
+        // Export LandXML directly (no host needed)
+        if let Some(ref path) = landxml_path {
+            let _ = write_landxml(path, &tin_pts, &tin_tris, "DTM");
+        }
 
-        CommandStep::Done
+        CommandStep::CommitManyAndEnd(entities)
     }
 }
 
@@ -1075,6 +958,67 @@ impl InteractiveCommand for TinContourCommand {
 
         if entities.is_empty() { CommandStep::Cancel } else { CommandStep::CommitManyAndEnd(entities) }
     }
+}
+
+// ── TIN_BTEST — test block API: wrap existing TIN layer faces into a block ────
+//
+// Run TIN_BUILD first so there are 3DFACEs on layer "TIN". TIN_BTEST then:
+//   1. Creates block GEOTINSRF_TEST
+//   2. Moves those faces into the block via BlockEntityAdd
+//   3. Inserts a reference at world origin
+// This confirms BlockCreate / BlockEntityAdd / Insert work correctly, isolated
+// from the triangulation pipeline.
+
+fn cmd_tin_btest(host: &mut dyn HostApi) {
+    const BLOCK: &str = "GEOTINSRF_TEST";
+
+    // Count existing TIN faces
+    let count_q = host.query_entities(r#"{"type":"3DFACE","layer":"TIN","limit":1}"#);
+    let has_faces = count_q.map(|p| !p.entities.is_empty()).unwrap_or(false);
+    if !has_faces {
+        host.push_error("TIN_BTEST: no 3DFACEs found on layer 'TIN'. Run TIN_BUILD first.");
+        return;
+    }
+
+    // Delete previous test block if present
+    let _ = host.table_operation(TableOperation::BlockDelete { name: BLOCK.to_string() });
+
+    // Step 1: create empty block
+    match host.table_operation(TableOperation::BlockCreate {
+        name: BLOCK.to_string(),
+        entities: vec![],
+        base_point: [0.0, 0.0, 0.0],
+        erase_originals: false,
+        description: Some("TIN block test".to_string()),
+    }) {
+        Ok(_) => host.push_info("TIN_BTEST: block created OK"),
+        Err(e) => { host.push_error(&format!("TIN_BTEST: BlockCreate failed: {e}")); return; }
+    }
+
+    // Step 2: collect Face3D entities on TIN layer and add to block
+    let mut added = 0usize;
+    let mut offset = 0u64;
+    loop {
+        let q = format!(r#"{{"type":"3DFACE","layer":"TIN","limit":500,"offset":{offset}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            if let EntityType::Face3D(_) = e {
+                let _ = host.table_operation(TableOperation::BlockEntityAdd {
+                    block: BLOCK.to_string(),
+                    entity: e.clone(),
+                });
+                added += 1;
+            }
+        }
+        match page.next_offset { Some(n) => offset = n, None => break }
+    }
+    host.push_info(&format!("TIN_BTEST: added {added} faces to block"));
+
+    // Step 3: insert the block reference at world origin
+    let mut ins = Insert::new(BLOCK.to_string(), Vector3::new(0.0, 0.0, 0.0));
+    ins.common.layer = "0".to_string();
+    let _h = host.add_entity(EntityType::Insert(ins));
+    host.push_info("TIN_BTEST: INSERT placed — check that the block reference is visible.");
 }
 
 // ── TIN_CLEAR ─────────────────────────────────────────────────────────────────
