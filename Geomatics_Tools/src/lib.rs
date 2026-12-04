@@ -407,7 +407,10 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
     // ── Step 5: post-processing after dialog completes ───────────────────────
     // start_interactive blocks; on return we can use host again.
     let result = TIN_BUILD_RESULT.with(|r| r.borrow_mut().take());
-    let Some(result) = result else { return; };
+    let Some(result) = result else {
+        host.push_info("TIN_BUILD: cancelled (dialog dismissed or no triangles passed filters).");
+        return;
+    };
 
     let surface_name = &result.surface_name;
     let block_name = format!("GEOTINSRF_{surface_name}");
