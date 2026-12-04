@@ -8,9 +8,14 @@ use ocs_plugin_api::dialog::{DialogControl, DialogDef, DialogResponse, DialogVal
 
 use ocs_plugin_api::host::document::{
     EntityType,
-    entities::{Face3D, LwPolyline, LwVertex, Text, TextHorizontalAlignment, TextVerticalAlignment},
+    entities::{
+        Face3D, LwPolyline, LwVertex, Text, TextHorizontalAlignment, TextVerticalAlignment,
+        RasterImage, ImageDisplayFlags,
+    },
     types::Vector3,
 };
+
+mod osm;
 
 
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
@@ -164,30 +169,9 @@ impl BuiltinPlugin for SurfacePlugin {
     fn ribbon(&self) -> Box<dyn CadModule> { Box::new(SurfaceModule::new()) }
 
     fn on_load(&mut self, host: &mut dyn HostApi) {
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;TIN;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;3;TIN;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;TIN_CONTOUR_MINOR;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;8;TIN_CONTOUR_MINOR;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;TIN_CONTOUR_MAJOR;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;2;TIN_CONTOUR_MAJOR;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;NEW;TIN_CONTOUR_LABEL;;".to_string(),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: "-LAYER;COLOR;7;TIN_CONTOUR_LABEL;;".to_string(),
-        });
+        // Do NOT create layers here — that would mark every open document as
+        // modified and trigger "Unsaved Changes" dialogs on restart.
+        // Layers are created lazily in cmd_tin_build on first use.
         host.push_info("Geomatics Tools loaded — TIN_BUILD / TIN_CONTOUR / GEO_LOCATION / GEO_BASEMAP");
     }
 
@@ -218,7 +202,25 @@ ocs_plugin_api::export_plugin!(SurfacePlugin);
 //   4. On OK: clip interior points to boundary polygon, exclude void polygons,
 //      Delaunay-triangulate, write 3DFACEs on layer TIN.
 
+fn ensure_tin_layers(host: &mut dyn HostApi) {
+    for (name, color) in &[
+        ("TIN",               "3"),
+        ("TIN_CONTOUR_MINOR", "8"),
+        ("TIN_CONTOUR_MAJOR", "2"),
+        ("TIN_CONTOUR_LABEL", "7"),
+    ] {
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: format!("-LAYER;NEW;{name};;"),
+        });
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: format!("-LAYER;COLOR;{color};{name};;"),
+        });
+    }
+}
+
 fn cmd_tin_build(host: &mut dyn HostApi) {
+    ensure_tin_layers(host);
+
     // ── Step 1: scan ALL entities to find polygon layers ─────────────────────
     // Query without a type filter — catches LWPOLYLINE, POLYLINE, POLYLINE3D
     // regardless of how OCS names them internally after import.
@@ -1984,20 +1986,195 @@ fn cmd_geo_location(host: &mut dyn HostApi) {
     });
 }
 
-// ── GEO_BASEMAP — set location then load OSM XYZ basemap ─────────────────────
+// ── GEO_BASEMAP — fetch and insert web basemap covering drawing extent ────────
 //
-// Fires GEOGRAPHICLOCATION so the user sets their CRS, then GIS_Q_OSM_MAP
-// (Open-Infra-Studio GIS workbench) loads OSM XYZ tiles — no API key needed.
+// Auto-detects the drawing's bounding box from all entities, converts it from
+// the drawing's CRS (default EPSG:27700 BNG) to WGS84, downloads XYZ tiles
+// that cover the full extent, composites them into a single PNG, inserts it as
+// a RasterImage at the correct WCS position, then sends it to the back via
+// -DRAWORDER.
+
+std::thread_local! {
+    static BASEMAP_INSERTED: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
 
 fn cmd_geo_basemap(host: &mut dyn HostApi) {
-    let _ = host.run_command(CommandRequest::RunQuiet {
-        line: "GEOGRAPHICLOCATION".to_string(),
-    });
-    // Run (not RunQuiet) so OCS routes to the Open-Infra-Studio GIS_ handler.
-    let _ = host.run_command(CommandRequest::Run {
-        line: "GIS_Q_OSM_MAP".to_string(),
-    });
-    host.push_info("Geomatics Tools: OSM basemap loaded (\u{00a9} OpenStreetMap contributors, ODbL)");
+    // ── Scan all entities to compute XY bounding box ─────────────────────────
+    let mut min_e = f64::MAX;
+    let mut min_n = f64::MAX;
+    let mut max_e = f64::MIN;
+    let mut max_n = f64::MIN;
+    let mut count = 0u32;
+
+    let mut update = |x: f64, y: f64| {
+        min_e = min_e.min(x); max_e = max_e.max(x);
+        min_n = min_n.min(y); max_n = max_n.max(y);
+        count += 1;
+    };
+
+    let mut off = 0u64;
+    loop {
+        let q = format!(r#"{{"limit":2000,"offset":{off}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            match e {
+                EntityType::Point(p)      => update(p.location.x, p.location.y),
+                EntityType::Line(l)       => { update(l.start.x, l.start.y); update(l.end.x, l.end.y); }
+                EntityType::LwPolyline(p) => { for v in &p.vertices { update(v.location.x, v.location.y); } }
+                EntityType::Polyline(p)   => { for v in &p.vertices { update(v.location.x, v.location.y); } }
+                EntityType::Polyline3D(p) => { for v in &p.vertices { update(v.position.x, v.position.y); } }
+                EntityType::Face3D(f)     => {
+                    update(f.first_corner.x,  f.first_corner.y);
+                    update(f.second_corner.x, f.second_corner.y);
+                    update(f.third_corner.x,  f.third_corner.y);
+                }
+                EntityType::RasterImage(r) => { update(r.insertion_point.x, r.insertion_point.y); }
+                _ => {}
+            }
+        }
+        match page.next_offset { Some(n) => off = n, None => break }
+    }
+
+    if count == 0 || min_e >= max_e || min_n >= max_n {
+        host.push_error("GEO_BASEMAP: drawing is empty or has no geometry with XY extents.");
+        return;
+    }
+
+    // Add 10% margin
+    let dw = (max_e - min_e) * 0.1;
+    let dh = (max_n - min_n) * 0.1;
+    let bbox = [min_e - dw, min_n - dh, max_e + dw, max_n + dh];
+
+    host.push_info(&format!(
+        "GEO_BASEMAP: drawing extent E {:.0}–{:.0} N {:.0}–{:.0} ({count} vertices)",
+        bbox[0], bbox[2], bbox[1], bbox[3]
+    ));
+
+    BASEMAP_INSERTED.with(|b| b.set(false));
+    host.start_interactive(Box::new(GeoBasemapCommand { bbox }));
+
+    // After the interactive command ends, send the new image to the back
+    if BASEMAP_INSERTED.with(|b| b.get()) {
+        let _ = host.run_command(CommandRequest::RunQuiet {
+            line: "-DRAWORDER;L;;B;".to_string(),
+        });
+    }
+}
+
+struct GeoBasemapCommand {
+    bbox: [f64; 4], // [min_e, min_n, max_e, max_n]
+}
+
+/// Built-in tile sources.  URLs use {z}/{x}/{y} or query-param variants.
+const TILE_SOURCES: &[(&str, &str)] = &[
+    ("OpenStreetMap (road)",        "https://tile.openstreetmap.org/{z}/{x}/{y}.png"),
+    ("Google Maps (road)",          "https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"),
+    ("Google Satellite",            "https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"),
+    ("Google Hybrid",               "https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}"),
+    ("Esri World Imagery (aerial)", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"),
+];
+
+impl InteractiveCommand for GeoBasemapCommand {
+    fn prompt(&self) -> String { "Set basemap options in dialog".to_string() }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
+
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        let sources: Vec<String> = TILE_SOURCES.iter().map(|(name, _)| name.to_string()).collect();
+        let bbox_text = format!(
+            "Drawing bbox: E {:.0}\u{2013}{:.0}  N {:.0}\u{2013}{:.0}",
+            self.bbox[0], self.bbox[2], self.bbox[1], self.bbox[3]
+        );
+
+        Some(DialogDef::new("Load Web Basemap")
+            .with_control(DialogControl::InfoText { text: bbox_text, align_h: None })
+            .with_control(DialogControl::Choice {
+                id: "source".to_string(),
+                label: "Map source".to_string(),
+                options: sources,
+                default_index: 0,
+            })
+            .with_control(DialogControl::Number {
+                id: "epsg".to_string(),
+                label: "Drawing CRS (EPSG code)".to_string(),
+                default: 27700.0, min: Some(1.0), max: Some(99999.0), step: Some(1.0),
+            })
+            .with_control(DialogControl::Number {
+                id: "zoom".to_string(),
+                label: "Zoom level (0 = auto, 8 city \u{2013} 18 building)".to_string(),
+                default: 0.0, min: Some(0.0), max: Some(18.0), step: Some(1.0),
+            })
+            .with_control(DialogControl::Text {
+                id: "layer".to_string(),
+                label: "Layer name".to_string(),
+                default: "BASEMAP".to_string(),
+            })
+            .submit_label("Download and insert"))
+    }
+
+    fn on_dialog_response(&mut self, resp: DialogResponse) -> CommandStep {
+        let values = match resp {
+            DialogResponse::Cancelled => return CommandStep::Cancel,
+            DialogResponse::Submitted(v) => v,
+        };
+
+        let source_url = match values.get("source") {
+            Some(DialogValue::Choice { index, .. }) =>
+                TILE_SOURCES.get(*index).map(|(_, u)| *u).unwrap_or(TILE_SOURCES[0].1),
+            _ => TILE_SOURCES[0].1,
+        };
+        let epsg = match values.get("epsg") {
+            Some(DialogValue::Number(v)) => v.round().clamp(1.0, 99999.0) as u16,
+            _ => 27700,
+        };
+        let zoom = match values.get("zoom") {
+            Some(DialogValue::Number(v)) => v.round().clamp(0.0, 18.0) as u8,
+            _ => 0,
+        };
+        let layer = match values.get("layer") {
+            Some(DialogValue::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => "BASEMAP".to_string(),
+        };
+
+        let cache_dir = {
+            let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+            std::path::PathBuf::from(appdata)
+                .join("OpenCADStudio").join("plugins")
+                .join("io.github.aphgm.geomatics").join("basemap_cache")
+        };
+
+        let [min_e, min_n, max_e, max_n] = self.bbox;
+
+        match osm::fetch_basemap(source_url, epsg, min_e, min_n, max_e, max_n, zoom, &cache_dir) {
+            Err(e) => {
+                // Can't push errors from on_dialog_response (no host access)
+                // Write to a temp file so cmd_geo_basemap can report it
+                let _ = std::fs::write(
+                    cache_dir.join("last_error.txt"),
+                    &e,
+                );
+                CommandStep::Cancel
+            }
+            Ok(result) => {
+                let png_path = result.png_path.to_string_lossy().to_string();
+                let pxsz = result.pixel_size;
+
+                let mut img = RasterImage::new(
+                    &png_path,
+                    Vector3::new(result.insert_x, result.insert_y, 0.0),
+                    result.width_px as f64,
+                    result.height_px as f64,
+                );
+                img.u_vector = Vector3::new(pxsz, 0.0, 0.0);
+                img.v_vector = Vector3::new(0.0, pxsz, 0.0);
+                img.flags = ImageDisplayFlags::SHOW_IMAGE;
+                img.clipping_enabled = false;
+                img.common.layer = layer;
+
+                BASEMAP_INSERTED.with(|b| b.set(true));
+                CommandStep::CommitAndEnd(EntityType::RasterImage(img))
+            }
+        }
+    }
 }
 
 // ── GEO_ABOUT — show creator and tool information dialog ─────────────────────

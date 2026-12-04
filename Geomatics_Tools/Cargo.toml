@@ -13,3 +13,7 @@ crate-type = ["cdylib"]
 ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio.git", rev = "fe7adfcef1475a785961500cdce7965ce2fb0a2a", features = ["host"] }
 spade = "2"
 las   = { version = "0.8", features = ["laz"] }
+# OSM basemap: HTTP tile fetch and PNG composition
+ureq    = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+image   = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+proj4rs = { version = "0.3", features = ["crs-definitions"] }
