@@ -816,14 +816,14 @@ fn cmd_tin_layers(host: &mut dyn HostApi) {
 
 // ── TIN_CONTOUR ───────────────────────────────────────────────────────────────
 
-fn cmd_tin_contour(host: &mut dyn HostApi) {
+fn load_tris_for_surface(host: &mut dyn HostApi, surface_name: &str) -> (Vec<[[f64; 3]; 3]>, f64, f64) {
+    let tin_layer = format!("{surface_name}-TIN");
     let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
     let mut z_min = f64::MAX;
     let mut z_max = f64::MIN;
-
     let mut off = 0u64;
     loop {
-        let q = format!(r#"{{"type":"3DFACE","layer":"TIN","limit":5000,"offset":{off}}}"#);
+        let q = format!(r#"{{"type":"3DFACE","layer":"{tin_layer}","limit":5000,"offset":{off}}}"#);
         let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
         for e in &page.entities {
             if let EntityType::Face3D(f) = e {
@@ -836,17 +836,30 @@ fn cmd_tin_contour(host: &mut dyn HostApi) {
         }
         match page.next_offset { Some(n) => off = n, None => break }
     }
+    (tris, z_min, z_max)
+}
 
-    if tris.is_empty() {
-        host.push_error("TIN_CONTOUR: no 3DFACE entities on TIN layer. Run TIN_BUILD first.");
+fn cmd_tin_contour(host: &mut dyn HostApi) {
+    let surfaces = find_tin_surfaces(host);
+    if surfaces.is_empty() {
+        host.push_error("TIN_CONTOUR: no TIN surfaces found. Run TIN_BUILD first.");
         return;
     }
-
+    // Load triangles for the first surface; dialog lets user pick if multiple
+    let surface_names: Vec<String> = surfaces.iter().map(|(_, n)| n.clone()).collect();
+    let (tris, z_min, z_max) = load_tris_for_surface(host, &surface_names[0]);
+    if tris.is_empty() {
+        host.push_error(&format!(
+            "TIN_CONTOUR: no triangles found for surface '{}'. Rebuild TIN.", surface_names[0]
+        ));
+        return;
+    }
     host.push_info(&format!("TIN_CONTOUR: {} triangles, Z {z_min:.3}–{z_max:.3}", tris.len()));
-    host.start_interactive(Box::new(TinContourCommand { tris, z_min, z_max }));
+    host.start_interactive(Box::new(TinContourCommand { surface_names, tris, z_min, z_max }));
 }
 
 struct TinContourCommand {
+    surface_names: Vec<String>,
     tris: Vec<[[f64; 3]; 3]>,
     z_min: f64,
     z_max: f64,
@@ -857,7 +870,16 @@ impl InteractiveCommand for TinContourCommand {
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
 
     fn modal_dialog(&self) -> Option<DialogDef> {
-        Some(DialogDef::new("Generate Contours")
+        let mut dlg = DialogDef::new("Generate Contours");
+        if self.surface_names.len() > 1 {
+            dlg = dlg.with_control(DialogControl::Choice {
+                id: "surface".to_string(),
+                label: "Surface".to_string(),
+                options: self.surface_names.clone(),
+                default_index: 0,
+            });
+        }
+        Some(dlg
             .with_control(DialogControl::Number {
                 id: "minor_interval".to_string(),
                 label: format!("Minor contour interval m  (Z {:.2}–{:.2})", self.z_min, self.z_max),
@@ -907,6 +929,17 @@ impl InteractiveCommand for TinContourCommand {
             DialogResponse::Submitted(v) => v,
         };
 
+        // Pick surface (only shown when multiple exist)
+        let surface_name = if self.surface_names.len() > 1 {
+            let idx = match values.get("surface") {
+                Some(DialogValue::Choice { index, .. }) => *index,
+                _ => 0,
+            };
+            self.surface_names.get(idx).cloned().unwrap_or_else(|| self.surface_names[0].clone())
+        } else {
+            self.surface_names[0].clone()
+        };
+
         let minor = match values.get("minor_interval") {
             Some(DialogValue::Number(v)) if *v > 0.0 => *v,
             _ => 0.25,
@@ -948,7 +981,11 @@ impl InteractiveCommand for TinContourCommand {
 
         while level <= last_level + eps {
             let is_major = level_idx % major_every == 0;
-            let layer = if is_major { "TIN_CONTOUR_MAJOR" } else { "TIN_CONTOUR_MINOR" };
+            let layer = if is_major {
+                format!("{surface_name}-CONTOUR-MAJOR")
+            } else {
+                format!("{surface_name}-CONTOUR-MINOR")
+            };
 
             let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
             for tri in &self.tris {
@@ -993,7 +1030,11 @@ impl InteractiveCommand for TinContourCommand {
                             entities.push(EntityType::LwPolyline(pl));
                         }
 
-                        for txt in texts { entities.push(EntityType::Text(txt)); }
+                        let label_layer = format!("{surface_name}-CONTOUR-LABEL");
+                        for mut txt in texts {
+                            txt.common.layer = label_layer.clone();
+                            entities.push(EntityType::Text(txt));
+                        }
                     } else {
                         let mut pl = LwPolyline::new();
                         pl.common.layer = layer.to_string();
