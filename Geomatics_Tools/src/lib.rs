@@ -192,7 +192,11 @@ impl BuiltinPlugin for SurfacePlugin {
             "_TIN_BTEST_APPLY"    => { cmd_tin_btest_apply(host);   true }
             "TIN_STYLE"           => { cmd_tin_style(host);         true }
             "_TIN_STYLE_APPLY"    => { cmd_tin_style_apply(host);   true }
-            "TIN_CONTOUR"         => { cmd_tin_contour(host);       true }
+            "TIN_CONTOUR"         => { cmd_tin_contour(host);        true }
+            "TIN_EXPORT"          => { cmd_tin_export(host);        true }
+            "_TIN_EXPORT_APPLY"   => { cmd_tin_export_apply(host);  true }
+            "TIN_EXPLODE"         => { cmd_tin_explode(host);       true }
+            "_TIN_EXPLODE_APPLY"  => { cmd_tin_explode_apply(host); true }
             "TIN_CLEAR"           => { cmd_tin_clear(host);         true }
             "TIN_LAYERS"          => { cmd_tin_layers(host);        true }
             "GEO_LOCATION"        => { cmd_geo_location(host);      true }
@@ -1300,6 +1304,398 @@ std::thread_local! {
         std::cell::RefCell::new(Vec::new());
     static TIN_STYLE_RESULT: std::cell::RefCell<Option<(String, usize, f64, usize)>> =
         std::cell::RefCell::new(None);
+    static TIN_EXPORT_PARAMS: std::cell::RefCell<Option<TinExportParams>> =
+        std::cell::RefCell::new(None);
+}
+
+// ── TIN_EXPORT ────────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct TinExportParams {
+    surface_name: String,
+    format: usize,       // 0=DXF 1=OBJ 2=STL
+    output_path: String,
+    boundary_layer: Option<String>,
+    void_layer: Option<String>,
+}
+
+fn write_dxf_faces(path: &str, tris: &[[[f64; 3]; 3]]) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    writeln!(f, "0\nSECTION\n2\nENTITIES").map_err(|e| e.to_string())?;
+    for tri in tris {
+        writeln!(f,
+            "0\n3DFACE\n8\n0\n10\n{:.6}\n20\n{:.6}\n30\n{:.6}\n11\n{:.6}\n21\n{:.6}\n31\n{:.6}\n12\n{:.6}\n22\n{:.6}\n32\n{:.6}\n13\n{:.6}\n23\n{:.6}\n33\n{:.6}",
+            tri[0][0], tri[0][1], tri[0][2],
+            tri[1][0], tri[1][1], tri[1][2],
+            tri[2][0], tri[2][1], tri[2][2],
+            tri[2][0], tri[2][1], tri[2][2],
+        ).map_err(|e| e.to_string())?;
+    }
+    writeln!(f, "0\nENDSEC\n0\nEOF").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_obj_faces(path: &str, tris: &[[[f64; 3]; 3]]) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    writeln!(f, "# TIN Surface exported by Geomatics Tools").map_err(|e| e.to_string())?;
+    for tri in tris {
+        for v in tri {
+            writeln!(f, "v {:.6} {:.6} {:.6}", v[0], v[1], v[2]).map_err(|e| e.to_string())?;
+        }
+    }
+    for i in 0..tris.len() {
+        let b = i * 3 + 1;
+        writeln!(f, "f {} {} {}", b, b + 1, b + 2).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_stl_faces(path: &str, tris: &[[[f64; 3]; 3]]) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    writeln!(f, "solid TIN").map_err(|e| e.to_string())?;
+    for tri in tris {
+        // compute face normal
+        let ab = [tri[1][0]-tri[0][0], tri[1][1]-tri[0][1], tri[1][2]-tri[0][2]];
+        let ac = [tri[2][0]-tri[0][0], tri[2][1]-tri[0][1], tri[2][2]-tri[0][2]];
+        let nx = ab[1]*ac[2] - ab[2]*ac[1];
+        let ny = ab[2]*ac[0] - ab[0]*ac[2];
+        let nz = ab[0]*ac[1] - ab[1]*ac[0];
+        let len = (nx*nx + ny*ny + nz*nz).sqrt().max(1e-12);
+        writeln!(f, "  facet normal {:.6} {:.6} {:.6}", nx/len, ny/len, nz/len).map_err(|e| e.to_string())?;
+        writeln!(f, "    outer loop").map_err(|e| e.to_string())?;
+        for v in tri {
+            writeln!(f, "      vertex {:.6} {:.6} {:.6}", v[0], v[1], v[2]).map_err(|e| e.to_string())?;
+        }
+        writeln!(f, "    endloop\n  endfacet").map_err(|e| e.to_string())?;
+    }
+    writeln!(f, "endsolid TIN").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn clip_tris_to_boundary(
+    tris: Vec<[[f64; 3]; 3]>,
+    boundary: &[Vec<[f64; 3]>],
+    voids: &[Vec<[f64; 3]>],
+) -> Vec<[[f64; 3]; 3]> {
+    tris.into_iter().filter(|tri| {
+        let cx = (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0;
+        let cy = (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0;
+        let in_boundary = boundary.iter().any(|r| point_in_ring([cx, cy], r));
+        let in_void = voids.iter().any(|r| point_in_ring([cx, cy], r));
+        in_boundary && !in_void
+    }).collect()
+}
+
+fn cmd_tin_export_apply(host: &mut dyn HostApi) {
+    let params = TIN_EXPORT_PARAMS.with(|p| p.borrow_mut().take());
+    let Some(p) = params else {
+        host.push_error("_TIN_EXPORT_APPLY: no pending export params");
+        return;
+    };
+
+    // Load triangles from block layer
+    let (mut tris, _, _) = load_tris_for_surface(host, &p.surface_name);
+    if tris.is_empty() {
+        host.push_error(&format!("TIN_EXPORT: no triangles found for '{}'", p.surface_name));
+        return;
+    }
+
+    // Clip if boundary specified
+    if let Some(ref blayer) = p.boundary_layer {
+        // Collect boundary rings from selected layer
+        let mut boundary_rings: Vec<Vec<[f64;3]>> = Vec::new();
+        let mut void_rings:     Vec<Vec<[f64;3]>> = Vec::new();
+        let mut off = 0u64;
+        loop {
+            let q = format!(r#"{{"limit":2000,"offset":{off}}}"#);
+            let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+            for e in &page.entities {
+                let (layer_opt, ring_opt): (Option<String>, Option<Vec<[f64;3]>>) = match e {
+                    EntityType::LwPolyline(pl) if pl.vertices.len() >= 3 => {
+                        let z = pl.elevation;
+                        let r = pl.vertices.iter().map(|v| [v.location.x, v.location.y, z]).collect();
+                        (Some(pl.common.layer.clone()), Some(r))
+                    }
+                    EntityType::Polyline(pl) if pl.vertices.len() >= 3 => {
+                        let r = pl.vertices.iter().map(|v| [v.location.x, v.location.y, v.location.z]).collect();
+                        (Some(pl.common.layer.clone()), Some(r))
+                    }
+                    EntityType::Polyline3D(pl) if pl.vertices.len() >= 3 => {
+                        let r = pl.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect();
+                        (Some(pl.common.layer.clone()), Some(r))
+                    }
+                    _ => (None, None),
+                };
+                if let (Some(layer), Some(ring)) = (layer_opt, ring_opt) {
+                    if layer == *blayer { boundary_rings.push(ring); }
+                    else if p.void_layer.as_deref() == Some(layer.as_str()) { void_rings.push(ring); }
+                }
+            }
+            match page.next_offset { Some(n) => off = n, None => break }
+        }
+        if !boundary_rings.is_empty() {
+            tris = clip_tris_to_boundary(tris, &boundary_rings, &void_rings);
+        }
+    }
+
+    if tris.is_empty() {
+        host.push_error("TIN_EXPORT: no triangles remain after clipping");
+        return;
+    }
+
+    let result = match p.format {
+        0 => write_dxf_faces(&p.output_path, &tris),
+        1 => write_obj_faces(&p.output_path, &tris),
+        _ => write_stl_faces(&p.output_path, &tris),
+    };
+
+    match result {
+        Ok(()) => host.push_info(&format!(
+            "TIN_EXPORT: {} triangles written to {}", tris.len(), p.output_path
+        )),
+        Err(e) => host.push_error(&format!("TIN_EXPORT: write failed — {e}")),
+    }
+}
+
+fn cmd_tin_export(host: &mut dyn HostApi) {
+    let surfaces = find_tin_surfaces(host);
+    if surfaces.is_empty() {
+        host.push_error("TIN_EXPORT: no TIN surfaces found. Run TIN_BUILD first.");
+        return;
+    }
+
+    // Collect polygon layers for boundary/void choice
+    let mut poly_layer_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut off = 0u64;
+    loop {
+        let q = format!(r#"{{"limit":2000,"offset":{off}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            let layer_opt: Option<String> = match e {
+                EntityType::LwPolyline(pl) if pl.vertices.len() >= 3 => Some(pl.common.layer.clone()),
+                EntityType::Polyline(pl)   if pl.vertices.len() >= 3 => Some(pl.common.layer.clone()),
+                EntityType::Polyline3D(pl) if pl.vertices.len() >= 3 => Some(pl.common.layer.clone()),
+                _ => None,
+            };
+            if let Some(layer) = layer_opt {
+                if !is_surface_sublayer(&layer) { poly_layer_set.insert(layer); }
+            }
+        }
+        match page.next_offset { Some(n) => off = n, None => break }
+    }
+
+    let mut poly_layers: Vec<String> = poly_layer_set.into_iter().collect();
+    poly_layers.sort();
+
+    TIN_EXPORT_PARAMS.with(|p| { *p.borrow_mut() = None; });
+    host.start_interactive(Box::new(TinExportCommand {
+        surface_names: surfaces.iter().map(|(_, n)| n.clone()).collect(),
+        poly_layers,
+        applied: false,
+    }));
+}
+
+struct TinExportCommand {
+    surface_names: Vec<String>,
+    poly_layers: Vec<String>,
+    applied: bool,
+}
+
+impl InteractiveCommand for TinExportCommand {
+    fn prompt(&self) -> String { "Set export options in dialog".to_string() }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
+
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        if self.applied { return None; }
+        let mut boundary_opts = vec!["(entire surface — no clip)".to_string()];
+        boundary_opts.extend(self.poly_layers.clone());
+        let mut void_opts = vec!["(none)".to_string()];
+        void_opts.extend(self.poly_layers.clone());
+
+        let mut dlg = DialogDef::new("Export TIN Surface");
+        if self.surface_names.len() > 1 {
+            dlg = dlg.with_control(DialogControl::Choice {
+                id: "surface".to_string(),
+                label: "Surface".to_string(),
+                options: self.surface_names.clone(),
+                default_index: 0,
+            });
+        }
+        Some(dlg
+            .with_control(DialogControl::Choice {
+                id: "format".to_string(),
+                label: "Export format".to_string(),
+                options: vec!["DXF (3DFACE entities)".to_string(), "OBJ (mesh)".to_string(), "STL (mesh)".to_string()],
+                default_index: 2,
+            })
+            .with_control(DialogControl::Text {
+                id: "output_path".to_string(),
+                label: "Output file path with extension (e.g. C:\\Exports\\DTM.stl)".to_string(),
+                default: String::new(),
+            })
+            .with_control(DialogControl::Choice {
+                id: "boundary_layer".to_string(),
+                label: "Clip boundary layer".to_string(),
+                options: boundary_opts,
+                default_index: 0,
+            })
+            .with_control(DialogControl::Choice {
+                id: "void_layer".to_string(),
+                label: "Void (hole) layer".to_string(),
+                options: void_opts,
+                default_index: 0,
+            })
+            .submit_label("Export"))
+    }
+
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        if self.applied { return CommandStep::Done; }
+        let values = match response {
+            DialogResponse::Cancelled => return CommandStep::Cancel,
+            DialogResponse::Submitted(v) => v,
+        };
+
+        let surface_name = if self.surface_names.len() > 1 {
+            let idx = match values.get("surface") {
+                Some(DialogValue::Choice { index, .. }) => *index,
+                _ => 0,
+            };
+            self.surface_names.get(idx).cloned().unwrap_or_else(|| self.surface_names[0].clone())
+        } else {
+            self.surface_names[0].clone()
+        };
+
+        let format = match values.get("format") {
+            Some(DialogValue::Choice { index, .. }) => *index,
+            _ => 2,
+        };
+
+        let output_path = match values.get("output_path") {
+            Some(DialogValue::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => {
+                return CommandStep::Cancel;
+            }
+        };
+
+        let boundary_layer = match values.get("boundary_layer") {
+            Some(DialogValue::Choice { index, text }) if *index > 0 => Some(text.clone()),
+            _ => None,
+        };
+
+        let void_layer = match values.get("void_layer") {
+            Some(DialogValue::Choice { index, text }) if *index > 0 => Some(text.clone()),
+            _ => None,
+        };
+
+        TIN_EXPORT_PARAMS.with(|p| {
+            *p.borrow_mut() = Some(TinExportParams { surface_name, format, output_path, boundary_layer, void_layer });
+        });
+        self.applied = true;
+        CommandStep::Dispatch("_TIN_EXPORT_APPLY".to_string())
+    }
+}
+
+// ── TIN_EXPLODE ───────────────────────────────────────────────────────────────
+
+fn cmd_tin_explode(host: &mut dyn HostApi) {
+    let surfaces = find_tin_surfaces(host);
+    if surfaces.is_empty() {
+        host.push_error("TIN_EXPLODE: no TIN surfaces found. Run TIN_BUILD first.");
+        return;
+    }
+
+    // If only one surface, explode it directly; otherwise show picker
+    if surfaces.len() == 1 {
+        do_tin_explode(host, &surfaces[0].1);
+    } else {
+        host.start_interactive(Box::new(TinExplodeCommand {
+            surface_names: surfaces.iter().map(|(_, n)| n.clone()).collect(),
+        }));
+    }
+}
+
+fn do_tin_explode(host: &mut dyn HostApi, surface_name: &str) {
+    let (tris, _, _) = load_tris_for_surface(host, surface_name);
+    if tris.is_empty() {
+        host.push_error(&format!("TIN_EXPLODE: no triangles found for '{surface_name}'"));
+        return;
+    }
+    let layer = format!("{surface_name}-TIN-EXPLODED");
+    let mut entities: Vec<EntityType> = Vec::with_capacity(tris.len());
+    for tri in &tris {
+        let mut face = Face3D::triangle(
+            Vector3::new(tri[0][0], tri[0][1], tri[0][2]),
+            Vector3::new(tri[1][0], tri[1][1], tri[1][2]),
+            Vector3::new(tri[2][0], tri[2][1], tri[2][2]),
+        );
+        face.common.layer = layer.clone();
+        entities.push(EntityType::Face3D(face));
+    }
+    host.begin_undo_group("TIN_EXPLODE");
+    // Create the exploded layer
+    let _ = host.run_command(CommandRequest::RunQuiet {
+        line: format!("-LAYER\nNEW\n{layer}\n\n"),
+    });
+    let _ = host.run_command(CommandRequest::RunQuiet {
+        line: format!("-LAYER\nCOLOR\n3\n{layer}\n\n"),
+    });
+    let count = entities.len();
+    for e in entities { host.add_entity(e); }
+    host.end_undo_group();
+    host.push_info(&format!("TIN_EXPLODE: {count} 3DFACE entities placed on layer '{layer}'"));
+}
+
+struct TinExplodeCommand {
+    surface_names: Vec<String>,
+}
+
+impl InteractiveCommand for TinExplodeCommand {
+    fn prompt(&self) -> String { "Choose surface to explode in dialog".to_string() }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
+
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        Some(DialogDef::new("Explode TIN to 3DFACE Entities")
+            .with_control(DialogControl::Choice {
+                id: "surface".to_string(),
+                label: "Surface".to_string(),
+                options: self.surface_names.clone(),
+                default_index: 0,
+            })
+            .submit_label("Explode"))
+    }
+
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        let values = match response {
+            DialogResponse::Cancelled => return CommandStep::Cancel,
+            DialogResponse::Submitted(v) => v,
+        };
+        let idx = match values.get("surface") {
+            Some(DialogValue::Choice { index, .. }) => *index,
+            _ => 0,
+        };
+        let name = self.surface_names.get(idx).cloned().unwrap_or_default();
+        // Store for dispatch (needs host access)
+        TIN_EXPORT_PARAMS.with(|p| {
+            *p.borrow_mut() = Some(TinExportParams {
+                surface_name: name,
+                format: 99, // sentinel: explode mode
+                output_path: String::new(),
+                boundary_layer: None,
+                void_layer: None,
+            });
+        });
+        CommandStep::Dispatch("_TIN_EXPLODE_APPLY".to_string())
+    }
+}
+
+fn cmd_tin_explode_apply(host: &mut dyn HostApi) {
+    let params = TIN_EXPORT_PARAMS.with(|p| p.borrow_mut().take());
+    if let Some(p) = params {
+        do_tin_explode(host, &p.surface_name);
+    }
 }
 
 // ── TIN_STYLE ─────────────────────────────────────────────────────────────────
