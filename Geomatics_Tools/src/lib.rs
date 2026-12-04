@@ -972,21 +972,31 @@ impl InteractiveCommand for TinContourCommand {
 fn cmd_tin_btest(host: &mut dyn HostApi) {
     const BLOCK: &str = "GEOTINSRF_TEST";
 
-    // Count existing TIN faces
-    let count_q = host.query_entities(r#"{"type":"3DFACE","layer":"TIN","limit":1}"#);
-    let has_faces = count_q.map(|p| !p.entities.is_empty()).unwrap_or(false);
-    if !has_faces {
+    // Step 1: collect handles of all Face3D entities on layer "TIN"
+    let mut handles: Vec<ocs_plugin_api::host::Handle> = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let q = format!(r#"{{"type":"3DFACE","layer":"TIN","limit":500,"offset":{offset}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            if let EntityType::Face3D(f) = e { handles.push(f.common.handle); }
+        }
+        match page.next_offset { Some(n) => offset = n, None => break }
+    }
+
+    if handles.is_empty() {
         host.push_error("TIN_BTEST: no 3DFACEs found on layer 'TIN'. Run TIN_BUILD first.");
         return;
     }
+    host.push_info(&format!("TIN_BTEST: collected {} face handles", handles.len()));
 
     // Delete previous test block if present
     let _ = host.table_operation(TableOperation::BlockDelete { name: BLOCK.to_string() });
 
-    // Step 1: create empty block
+    // Step 2: create block referencing the existing face entities by handle
     match host.table_operation(TableOperation::BlockCreate {
         name: BLOCK.to_string(),
-        entities: vec![],
+        entities: handles,
         base_point: [0.0, 0.0, 0.0],
         erase_originals: false,
         description: Some("TIN block test".to_string()),
@@ -994,25 +1004,6 @@ fn cmd_tin_btest(host: &mut dyn HostApi) {
         Ok(_) => host.push_info("TIN_BTEST: block created OK"),
         Err(e) => { host.push_error(&format!("TIN_BTEST: BlockCreate failed: {e}")); return; }
     }
-
-    // Step 2: collect Face3D entities on TIN layer and add to block
-    let mut added = 0usize;
-    let mut offset = 0u64;
-    loop {
-        let q = format!(r#"{{"type":"3DFACE","layer":"TIN","limit":500,"offset":{offset}}}"#);
-        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
-        for e in &page.entities {
-            if let EntityType::Face3D(_) = e {
-                let _ = host.table_operation(TableOperation::BlockEntityAdd {
-                    block: BLOCK.to_string(),
-                    entity: e.clone(),
-                });
-                added += 1;
-            }
-        }
-        match page.next_offset { Some(n) => offset = n, None => break }
-    }
-    host.push_info(&format!("TIN_BTEST: added {added} faces to block"));
 
     // Step 3: insert the block reference at world origin
     let mut ins = Insert::new(BLOCK.to_string(), Vector3::new(0.0, 0.0, 0.0));
