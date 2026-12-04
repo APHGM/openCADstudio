@@ -1,0 +1,11 @@
+[plugin]
+id = "com.geocentroid.geomatics"
+name = "Geomatics Tools"
+version = "0.1.0"
+description = "Geomatics Tools for Open CAD Studio: TIN, contour, location and basemap"
+
+[opencad]
+api_version = 33
+ribbon_order = 91
+command_prefixes = ["TIN_", "PC_", "GEO_"]
+xdata_apps = ["TINSURFACE"]

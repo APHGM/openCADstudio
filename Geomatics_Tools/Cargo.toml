@@ -1,8 +1,8 @@
 [package]
-name = "ocs-surface"
+name = "geomatics-tools"
 version = "0.1.0"
 edition = "2021"
-description = "Civil surface tools for Open CAD Studio: TIN generation and contour extraction"
+description = "Geomatics Tools for Open CAD Studio: TIN, contour, location and basemap"
 license = "GPL-3.0-only"
 
 [lib]

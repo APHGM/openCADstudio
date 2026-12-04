@@ -59,15 +59,15 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: ocs_pointcloud_clip.dll
+            artifact: geomatics_tools.dll
 
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: libocs_pointcloud_clip.so
+            artifact: libgeomatics_tools.so
 
           - os: macos-latest
             target: x86_64-apple-darwin
-            artifact: libocs_pointcloud_clip.dylib
+            artifact: libgeomatics_tools.dylib
 
     steps:
       - uses: actions/checkout@v4
@@ -75,14 +75,14 @@ jobs:
       - name: Pin ocs_plugin_api to latest OCS commit
         shell: bash
         run: |
-          sed -i 's/rev = "[a-f0-9]*"/rev = "${{ needs.resolve-ocs.outputs.commit }}"/' Cargo.toml
+          sed -i 's/rev = "[a-f0-9]*"/rev = "${{ needs.resolve-ocs.outputs.commit }}"/' Geomatics_Tools/Cargo.toml
           echo "Pinned to OCS ${{ needs.resolve-ocs.outputs.tag }} (${{ needs.resolve-ocs.outputs.commit }})"
-          cat Cargo.toml
+          cat Geomatics_Tools/Cargo.toml
 
       - name: Update plugin.toml api_version
         shell: bash
         run: |
-          sed -i 's/^api_version = .*/api_version = ${{ needs.resolve-ocs.outputs.api }}/' plugin.toml
+          sed -i 's/^api_version = .*/api_version = ${{ needs.resolve-ocs.outputs.api }}/' Geomatics_Tools/plugin.toml
           echo "plugin.toml api_version set to ${{ needs.resolve-ocs.outputs.api }}"
 
       - name: Install Rust (stable)
@@ -90,17 +90,20 @@ jobs:
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Geomatics_Tools
 
       - name: Build release
+        working-directory: Geomatics_Tools
         run: cargo build --release
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ocs-pointcloud-clip-${{ matrix.target }}
+          name: geomatics-tools-${{ matrix.target }}
           path: |
-            target/release/${{ matrix.artifact }}
-            plugin.toml
+            Geomatics_Tools/target/release/${{ matrix.artifact }}
+            Geomatics_Tools/plugin.toml
           retention-days: 30
 
   # ── 3. Publish a GitHub release (schedule + manual only) ────────────────────
@@ -122,23 +125,23 @@ jobs:
         run: |
           mkdir -p release
           # Windows
-          cp artifacts/ocs-pointcloud-clip-x86_64-pc-windows-msvc/ocs_pointcloud_clip.dll \
-             release/ocs_pointcloud_clip-windows-x86_64.dll || true
-          cp artifacts/ocs-pointcloud-clip-x86_64-pc-windows-msvc/plugin.toml \
+          cp artifacts/geomatics-tools-x86_64-pc-windows-msvc/geomatics_tools.dll \
+             release/geomatics_tools-windows-x86_64.dll || true
+          cp artifacts/geomatics-tools-x86_64-pc-windows-msvc/plugin.toml \
              release/plugin.toml || true
           # Linux
-          cp artifacts/ocs-pointcloud-clip-x86_64-unknown-linux-gnu/libocs_pointcloud_clip.so \
-             release/ocs_pointcloud_clip-linux-x86_64.so || true
+          cp artifacts/geomatics-tools-x86_64-unknown-linux-gnu/libgeomatics_tools.so \
+             release/geomatics_tools-linux-x86_64.so || true
           # macOS
-          cp artifacts/ocs-pointcloud-clip-x86_64-apple-darwin/libocs_pointcloud_clip.dylib \
-             release/ocs_pointcloud_clip-macos-x86_64.dylib || true
+          cp artifacts/geomatics-tools-x86_64-apple-darwin/libgeomatics_tools.dylib \
+             release/geomatics_tools-macos-x86_64.dylib || true
           ls -lh release/
 
       - name: Create / update GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: plugin-${{ needs.resolve-ocs.outputs.tag }}
-          name: "Point Cloud Clip — OCS ${{ needs.resolve-ocs.outputs.tag }}"
+          name: "Geomatics Tools — OCS ${{ needs.resolve-ocs.outputs.tag }}"
           body: |
             Auto-built against **Open CAD Studio ${{ needs.resolve-ocs.outputs.tag }}**
             Plugin API version: **${{ needs.resolve-ocs.outputs.api }}**
@@ -146,16 +149,21 @@ jobs:
             ## Install
             1. Download the `.dll` (Windows), `.so` (Linux), or `.dylib` (macOS) for your platform
             2. Copy it **and** `plugin.toml` to:
-               - Windows: `%APPDATA%\OpenCADStudio\plugins\com.geocentroid.pcclip\`
-               - Linux/macOS: `~/.config/OpenCADStudio/plugins/com.geocentroid.pcclip/`
+               - Windows: `%APPDATA%\OpenCADStudio\plugins\com.geocentroid.geomatics\`
+               - Linux/macOS: `~/.config/OpenCADStudio/plugins/com.geocentroid.geomatics/`
             3. Restart Open CAD Studio
 
             ## Commands
             | Command | Action |
             |---|---|
-            | `PC_CLIP` | Draw clip region (narrows view) |
-            | `PC_BACK` | Go back one clip level |
-            | `PC_RELEASE` | Remove all clips |
-            | `PC_STATUS` | Show current clip depth |
+            | `TIN_BUILD` | Build TIN surface from 3D points |
+            | `TIN_CONTOUR` | Extract contour lines from TIN |
+            | `TIN_CLEAR` | Clear TIN surface |
+            | `TIN_LAYERS` | Scan document layers |
+            | `GEO_LOCATION` | Set geographic location (EPSG/CRS) |
+            | `GEO_BASEMAP` | Set location and load OSM basemap |
+            | `GEO_ABOUT` | About Geomatics Tools |
+
+            > **Note:** `GEO_BASEMAP` requires Open-Infra-Studio (the OCS GIS workbench) for OSM tile loading.
           files: release/*
           make_latest: true

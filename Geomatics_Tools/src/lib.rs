@@ -67,14 +67,14 @@ std::thread_local! {
 // ── Manifest ──────────────────────────────────────────────────────────────────
 
 static MANIFEST: PluginManifest = PluginManifest {
-    id: "com.geocentroid.surface",
-    name: "My Plugin",
+    id: "com.geocentroid.geomatics",
+    name: "Geomatics Tools",
     version: env!("CARGO_PKG_VERSION"),
-    description: "TIN generation and contour extraction",
+    description: "TIN, contour, location and basemap tools for Open CAD Studio",
     api_version: ApiVersion::CURRENT,
     ribbon_order: 91,
     xdata_apps: &["TINSURFACE"],
-    command_prefixes: &["TIN_", "PC_"],
+    command_prefixes: &["TIN_", "PC_", "GEO_"],
 };
 
 // ── Ribbon ────────────────────────────────────────────────────────────────────
@@ -121,14 +121,37 @@ impl SurfaceModule {
                         }),
                     ],
                 },
+                RibbonGroup {
+                    title: "Location",
+                    tools: vec![
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "GEO_LOCATION_BTN",
+                            label: "Set Location",
+                            icon: IconKind::Glyph("📍"),
+                            event: ModuleEvent::Command("GEO_LOCATION".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "GEO_BASEMAP_BTN",
+                            label: "Load Basemap",
+                            icon: IconKind::Glyph("🗺"),
+                            event: ModuleEvent::Command("GEO_BASEMAP".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "GEO_ABOUT_BTN",
+                            label: "About",
+                            icon: IconKind::Glyph("ℹ"),
+                            event: ModuleEvent::Command("GEO_ABOUT".to_string()),
+                        }),
+                    ],
+                },
             ],
         }
     }
 }
 
 impl CadModule for SurfaceModule {
-    fn id(&self) -> &'static str { "SURFACE_MODULE" }
-    fn title(&self) -> &'static str { "My Plugin" }
+    fn id(&self) -> &'static str { "GEOMATICS_MODULE" }
+    fn title(&self) -> &'static str { "Geomatics Tools" }
     fn ribbon_groups(&self) -> &[RibbonGroup] { &self.groups }
 }
 
@@ -165,17 +188,20 @@ impl BuiltinPlugin for SurfacePlugin {
         let _ = host.run_command(CommandRequest::RunQuiet {
             line: "-LAYER;COLOR;7;TIN_CONTOUR_LABEL;;".to_string(),
         });
-        host.push_info("My Plugin loaded — TIN_BUILD / TIN_CONTOUR");
+        host.push_info("Geomatics Tools loaded — TIN_BUILD / TIN_CONTOUR / GEO_LOCATION / GEO_BASEMAP");
     }
 
     fn on_notification(&mut self, _cmd_id: Option<u64>, _n: HostNotification) {}
 
     fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {
         match cmd {
-            "TIN_BUILD"   => { cmd_tin_build(host);   true }
-            "TIN_CONTOUR" => { cmd_tin_contour(host); true }
-            "TIN_CLEAR"   => { cmd_tin_clear(host);   true }
-            "TIN_LAYERS"  => { cmd_tin_layers(host);  true }
+            "TIN_BUILD"    => { cmd_tin_build(host);    true }
+            "TIN_CONTOUR"  => { cmd_tin_contour(host);  true }
+            "TIN_CLEAR"    => { cmd_tin_clear(host);    true }
+            "TIN_LAYERS"   => { cmd_tin_layers(host);   true }
+            "GEO_LOCATION" => { cmd_geo_location(host); true }
+            "GEO_BASEMAP"  => { cmd_geo_basemap(host);  true }
+            "GEO_ABOUT"    => { cmd_geo_about(host);    true }
             _ => false,
         }
     }
@@ -1948,4 +1974,74 @@ impl InteractiveCommand for PcSectionCommand {
 
         CommandStep::CommitManyAndEnd(entities)
     }
+}
+
+// ── GEO_LOCATION — open built-in GEOGRAPHICLOCATION dialog ───────────────────
+
+fn cmd_geo_location(host: &mut dyn HostApi) {
+    let _ = host.run_command(CommandRequest::RunQuiet {
+        line: "GEOGRAPHICLOCATION".to_string(),
+    });
+}
+
+// ── GEO_BASEMAP — set location then load OSM XYZ basemap ─────────────────────
+//
+// Fires GEOGRAPHICLOCATION so the user sets their CRS, then GIS_Q_OSM_MAP
+// (Open-Infra-Studio GIS workbench) loads OSM XYZ tiles — no API key needed.
+
+fn cmd_geo_basemap(host: &mut dyn HostApi) {
+    let _ = host.run_command(CommandRequest::RunQuiet {
+        line: "GEOGRAPHICLOCATION".to_string(),
+    });
+    let _ = host.run_command(CommandRequest::RunQuiet {
+        line: "GIS_Q_OSM_MAP".to_string(),
+    });
+    host.push_info("Geomatics Tools: OSM basemap loaded (\u{00a9} OpenStreetMap contributors, ODbL)");
+}
+
+// ── GEO_ABOUT — show creator and tool information dialog ─────────────────────
+
+struct GeoAboutCommand;
+impl GeoAboutCommand { fn new() -> Self { Self } }
+
+impl InteractiveCommand for GeoAboutCommand {
+    fn prompt(&self) -> String { "Geomatics Tools — About".to_string() }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
+
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        Some(DialogDef::new("About Geomatics Tools")
+            .with_control(DialogControl::InfoText {
+                text: "Geomatics Tools for Open CAD Studio".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::InfoText {
+                text: "Built and open for edit and update as per user requirement.".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::InfoText {
+                text: "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::InfoText {
+                text: "Creator: Arun Prashad Hariharan".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::InfoText {
+                text: "Email: arunprashadh@gmail.com".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::InfoText {
+                text: "LinkedIn: linkedin.com/in/arun-prashad-hariharan".to_string(),
+                align_h: None,
+            })
+            .submit_label("Close"))
+    }
+
+    fn on_dialog_response(&mut self, _resp: DialogResponse) -> CommandStep {
+        CommandStep::Done
+    }
+}
+
+fn cmd_geo_about(host: &mut dyn HostApi) {
+    host.start_interactive(Box::new(GeoAboutCommand::new()));
 }
