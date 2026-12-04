@@ -1993,7 +1993,8 @@ fn cmd_geo_basemap(host: &mut dyn HostApi) {
     let _ = host.run_command(CommandRequest::RunQuiet {
         line: "GEOGRAPHICLOCATION".to_string(),
     });
-    let _ = host.run_command(CommandRequest::RunQuiet {
+    // Run (not RunQuiet) so OCS routes to the Open-Infra-Studio GIS_ handler.
+    let _ = host.run_command(CommandRequest::Run {
         line: "GIS_Q_OSM_MAP".to_string(),
     });
     host.push_info("Geomatics Tools: OSM basemap loaded (\u{00a9} OpenStreetMap contributors, ODbL)");
