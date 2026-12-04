@@ -1,5 +1,5 @@
 [plugin]
-id = "com.geocentroid.geomatics"
+id = "io.github.aphgm.geomatics"
 name = "Geomatics Tools"
 version = "0.1.0"
 description = "Geomatics Tools for Open CAD Studio: TIN, contour, location and basemap"

@@ -67,7 +67,7 @@ std::thread_local! {
 // ── Manifest ──────────────────────────────────────────────────────────────────
 
 static MANIFEST: PluginManifest = PluginManifest {
-    id: "com.geocentroid.geomatics",
+    id: "io.github.aphgm.geomatics",
     name: "Geomatics Tools",
     version: env!("CARGO_PKG_VERSION"),
     description: "TIN, contour, location and basemap tools for Open CAD Studio",

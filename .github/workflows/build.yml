@@ -149,8 +149,8 @@ jobs:
             ## Install
             1. Download the `.dll` (Windows), `.so` (Linux), or `.dylib` (macOS) for your platform
             2. Copy it **and** `plugin.toml` to:
-               - Windows: `%APPDATA%\OpenCADStudio\plugins\com.geocentroid.geomatics\`
-               - Linux/macOS: `~/.config/OpenCADStudio/plugins/com.geocentroid.geomatics/`
+               - Windows: `%APPDATA%\OpenCADStudio\plugins\io.github.aphgm.geomatics\`
+               - Linux/macOS: `~/.config/OpenCADStudio/plugins/io.github.aphgm.geomatics/`
             3. Restart Open CAD Studio
 
             ## Commands
