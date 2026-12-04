@@ -402,6 +402,7 @@ fn cmd_tin_build(host: &mut dyn HostApi) {
         polys_by_layer,
         all_pts,
         breaklines,
+        applied: false,
     };
     host.start_interactive(Box::new(cmd));
 }
@@ -413,6 +414,7 @@ struct TinBuildCommand {
     polys_by_layer: HashMap<String, Vec<Vec<[f64; 3]>>>,
     all_pts: Vec<([f64; 3], String)>,
     breaklines: Vec<Vec<[f64; 3]>>,
+    applied: bool,
 }
 
 
@@ -469,6 +471,9 @@ impl InteractiveCommand for TinBuildCommand {
     }
 
     fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        if self.applied {
+            return CommandStep::Done;
+        }
         let values = match response {
             DialogResponse::Cancelled => return CommandStep::Cancel,
             DialogResponse::Submitted(v) => v,
@@ -668,6 +673,7 @@ impl InteractiveCommand for TinBuildCommand {
                 z_max,
             });
         });
+        self.applied = true;
         CommandStep::Dispatch("_TIN_POST".to_string())
     }
 }
