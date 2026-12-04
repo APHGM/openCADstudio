@@ -428,6 +428,7 @@ impl InteractiveCommand for TinBuildCommand {
     }
 
     fn modal_dialog(&self) -> Option<DialogDef> {
+        if self.applied { return None; }
         let mut void_options = vec!["(none)".to_string()];
         void_options.extend(self.poly_layers.clone());
 
@@ -1412,6 +1413,7 @@ impl InteractiveCommand for TinStyleCommand {
     fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
 
     fn modal_dialog(&self) -> Option<DialogDef> {
+        if self.applied { return None; }
         Some(DialogDef::new("Surface Display Style")
             .with_control(DialogControl::Choice {
                 id: "surface".to_string(),
