@@ -187,6 +187,7 @@ impl BuiltinPlugin for SurfacePlugin {
     fn dispatch(&self, host: &mut dyn HostApi, cmd: &str) -> bool {
         match cmd {
             "TIN_BUILD"           => { cmd_tin_build(host);         true }
+            "_TIN_POST"           => { cmd_tin_post(host);          true }
             "TIN_BTEST"           => { cmd_tin_btest(host);         true }
             "_TIN_BTEST_APPLY"    => { cmd_tin_btest_apply(host);   true }
             "TIN_STYLE"           => { cmd_tin_style(host);         true }
@@ -214,6 +215,8 @@ ocs_plugin_api::export_plugin!(SurfacePlugin);
 //      Delaunay-triangulate, write 3DFACEs on layer TIN.
 
 fn ensure_surface_layers(host: &mut dyn HostApi, surface_name: &str) {
+    // Layers are auto-created when entities are added on them.
+    // This function only sets colors on those layers.
     for (suffix, color) in &[
         ("-TIN",              "3"),
         ("-CONTOUR-MINOR",    "8"),
@@ -223,10 +226,7 @@ fn ensure_surface_layers(host: &mut dyn HostApi, surface_name: &str) {
     ] {
         let lname = format!("{surface_name}{suffix}");
         let _ = host.run_command(CommandRequest::RunQuiet {
-            line: format!("-LAYER;NEW;{lname};;"),
-        });
-        let _ = host.run_command(CommandRequest::RunQuiet {
-            line: format!("-LAYER;COLOR;{color};{lname};;"),
+            line: format!("-LAYER\nCOLOR\n{color}\n{lname}\n\n"),
         });
     }
 }
@@ -258,7 +258,8 @@ fn apply_tin_style(host: &mut dyn HostApi, surface_name: &str, style_idx: usize)
     let toggle = |on: bool, suffix: &str| {
         let lname = format!("{surface_name}{suffix}");
         let verb = if on { "ON" } else { "OFF" };
-        format!("-LAYER;{verb};{lname};;")
+        // Try newline-separated -LAYER command (OCS uses \n as argument separator)
+        format!("-LAYER\n{verb}\n{lname}\n\n")
     };
     for line in [
         toggle(tin_on,     "-TIN"),
@@ -440,22 +441,6 @@ impl InteractiveCommand for TinBuildCommand {
                     max: None,
                     step: Some(1.0),
                 })
-                .with_control(DialogControl::Number {
-                    id: "minor_interval".to_string(),
-                    label: "Minor contour interval m (0 = no contours)".to_string(),
-                    default: 0.5,
-                    min: Some(0.0),
-                    max: None,
-                    step: Some(0.25),
-                })
-                .with_control(DialogControl::Number {
-                    id: "major_every".to_string(),
-                    label: "Major every N minor contours".to_string(),
-                    default: 5.0,
-                    min: Some(1.0),
-                    max: None,
-                    step: Some(1.0),
-                })
                 .with_control(DialogControl::Text {
                     id: "surface_name".to_string(),
                     label: "Surface name (used for layer prefix)".to_string(),
@@ -492,16 +477,6 @@ impl InteractiveCommand for TinBuildCommand {
         let max_edge: Option<f64> = match values.get("max_edge") {
             Some(DialogValue::Number(v)) if *v > 0.0 => Some(*v),
             _ => None,
-        };
-
-        let minor_interval: f64 = match values.get("minor_interval") {
-            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
-            _ => 0.0,
-        };
-
-        let major_every: usize = match values.get("major_every") {
-            Some(DialogValue::Number(v)) if *v >= 1.0 => v.round() as usize,
-            _ => 5,
         };
 
         let surface_name: String = match values.get("surface_name") {
@@ -621,11 +596,10 @@ impl InteractiveCommand for TinBuildCommand {
             for (k, entry) in new_entries { xy_map.insert(k, entry); }
         }
 
-        // ── Build Face3D entities ─────────────────────────────────────────────
+        // ── Build triangle list ───────────────────────────────────────────────
         let mut tin_pts: Vec<[f64; 3]> = Vec::new();
         let mut tin_tris: Vec<[usize; 3]> = Vec::new();
-        let mut tris_for_contour: Vec<[[f64; 3]; 3]> = Vec::new();
-        let mut entities: Vec<EntityType> = Vec::new();
+        let mut faces: Vec<[[f64; 3]; 3]> = Vec::new();
         let mut z_min = f64::MAX;
         let mut z_max = f64::MIN;
 
@@ -649,94 +623,131 @@ impl InteractiveCommand for TinBuildCommand {
             }
 
             for v in [p0, p1, p2] { z_min = z_min.min(v[2]); z_max = z_max.max(v[2]); }
-            tris_for_contour.push([p0, p1, p2]);
             let base = tin_pts.len();
             tin_pts.push(p0); tin_pts.push(p1); tin_pts.push(p2);
             tin_tris.push([base, base + 1, base + 2]);
-
-            let mut face_e = Face3D::triangle(
-                Vector3::new(p0[0], p0[1], p0[2]),
-                Vector3::new(p1[0], p1[1], p1[2]),
-                Vector3::new(p2[0], p2[1], p2[2]),
-            );
-            face_e.common.layer = format!("{surface_name}-TIN");
-            entities.push(EntityType::Face3D(face_e));
+            faces.push([p0, p1, p2]);
         }
 
-        // ── Outline from boundary rings ───────────────────────────────────────
-        if !entire_file {
-            for ring in &boundary_rings {
-                if ring.len() < 3 { continue; }
-                let mut pl = LwPolyline::new();
-                pl.common.layer = format!("{surface_name}-OUTLINE");
-                pl.is_closed = true;
-                pl.vertices = ring.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
-                entities.push(EntityType::LwPolyline(pl));
-            }
-        }
-
-        // ── Contours ─────────────────────────────────────────────────────────
-        if minor_interval > 0.0 && z_min < z_max {
-            let eps = 1e-9;
-            let first_level = (z_min / minor_interval).ceil() * minor_interval;
-            let last_level  = (z_max / minor_interval).floor() * minor_interval;
-            let mut level = first_level;
-            let mut level_idx = 0usize;
-            while level <= last_level + eps {
-                let is_major = level_idx % major_every == 0;
-                let layer = if is_major {
-                    format!("{surface_name}-CONTOUR-MAJOR")
-                } else {
-                    format!("{surface_name}-CONTOUR-MINOR")
-                };
-                let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
-                for tri in &tris_for_contour {
-                    if let Some((a, b)) = slice_triangle(tri, level) { segs.push((a, b)); }
-                }
-                if !segs.is_empty() {
-                    for chain in chain_segments(segs) {
-                        if chain.len() < 2 { continue; }
-                        if is_major {
-                            let (texts, _) = build_contour_labels(
-                                &chain, level, 20.0, 0.3, 0
-                            );
-                            let mut pl = LwPolyline::new();
-                            pl.common.layer = layer.clone();
-                            pl.elevation = level;
-                            pl.vertices = chain.iter()
-                                .map(|p| LwVertex::from_coords(p[0], p[1])).collect();
-                            entities.push(EntityType::LwPolyline(pl));
-                            for txt in texts {
-                                let mut t = txt;
-                                t.common.layer = format!("{surface_name}-CONTOUR-LABEL");
-                                entities.push(EntityType::Text(t));
-                            }
-                        } else {
-                            let mut pl = LwPolyline::new();
-                            pl.common.layer = layer.clone();
-                            pl.elevation = level;
-                            pl.vertices = chain.iter()
-                                .map(|p| LwVertex::from_coords(p[0], p[1])).collect();
-                            entities.push(EntityType::LwPolyline(pl));
-                        }
-                    }
-                }
-                level += minor_interval;
-                level_idx += 1;
-            }
-        }
-
-        if entities.is_empty() {
+        if faces.is_empty() {
             return CommandStep::Cancel;
         }
 
-        // Export LandXML directly (no host needed)
+        // Export LandXML (no host needed here)
         if let Some(ref path) = landxml_path {
-            let _ = write_landxml(path, &tin_pts, &tin_tris, "DTM");
+            let _ = write_landxml(path, &tin_pts, &tin_tris, &surface_name);
         }
 
-        CommandStep::CommitManyAndEnd(entities)
+        // Collect outline rings for the post step
+        let outline_rings: Vec<Vec<[f64; 3]>> = if entire_file {
+            vec![]
+        } else {
+            boundary_rings.iter().filter(|r| r.len() >= 3).cloned().collect()
+        };
+
+        // Store for cmd_tin_post, then dispatch with host access
+        TIN_POST_DATA.with(|d| {
+            *d.borrow_mut() = Some(TinPostData {
+                surface_name,
+                faces,
+                outline_rings,
+                z_min,
+                z_max,
+            });
+        });
+        CommandStep::Dispatch("_TIN_POST".to_string())
     }
+}
+
+struct TinPostData {
+    surface_name: String,
+    faces: Vec<[[f64; 3]; 3]>,
+    outline_rings: Vec<Vec<[f64; 3]>>,
+    z_min: f64,
+    z_max: f64,
+}
+
+std::thread_local! {
+    static TIN_POST_DATA: std::cell::RefCell<Option<TinPostData>> =
+        std::cell::RefCell::new(None);
+}
+
+fn cmd_tin_post(host: &mut dyn HostApi) {
+    let data = TIN_POST_DATA.with(|d| d.borrow_mut().take());
+    let Some(TinPostData { surface_name, faces, outline_rings, z_min: _, z_max: _ }) = data else {
+        host.push_error("_TIN_POST: no pending TIN data");
+        return;
+    };
+
+    let block_name = format!("GEOTINSRF_{surface_name}");
+    host.push_info(&format!("_TIN_POST: building surface '{surface_name}' ({} faces)", faces.len()));
+
+    // Remove old block if rebuilding
+    let _ = host.table_operation(TableOperation::BlockDelete { name: block_name.clone() });
+
+    // Also remove old INSERT(s) for this surface from the drawing
+    let old_surfaces = find_tin_surfaces(host);
+    for (h, n) in &old_surfaces {
+        if n == &surface_name { host.remove_entity(*h); }
+    }
+
+    host.begin_undo_group(&format!("TIN Build {surface_name}"));
+
+    // Add Face3D entities and collect handles for block creation
+    let mut handles: Vec<ocs_plugin_api::host::Handle> = Vec::with_capacity(faces.len());
+    for tri in &faces {
+        let mut f = Face3D::triangle(
+            Vector3::new(tri[0][0], tri[0][1], tri[0][2]),
+            Vector3::new(tri[1][0], tri[1][1], tri[1][2]),
+            Vector3::new(tri[2][0], tri[2][1], tri[2][2]),
+        );
+        f.common.layer = format!("{surface_name}-TIN");
+        let h = host.add_entity(EntityType::Face3D(f));
+        handles.push(h);
+    }
+
+    // Add outline polylines (not in block — they stay as drawing entities)
+    for ring in &outline_rings {
+        let mut pl = LwPolyline::new();
+        pl.common.layer = format!("{surface_name}-OUTLINE");
+        pl.is_closed = true;
+        pl.vertices = ring.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
+        host.add_entity(EntityType::LwPolyline(pl));
+    }
+
+    // Create block from face handles
+    match host.table_operation(TableOperation::BlockCreate {
+        name: block_name.clone(),
+        entities: handles,
+        base_point: [0.0, 0.0, 0.0],
+        erase_originals: true,
+        description: Some(format!("TIN surface: {surface_name}")),
+    }) {
+        Ok(_) => {},
+        Err(e) => {
+            host.end_undo_group();
+            host.push_error(&format!("_TIN_POST: BlockCreate failed: {e}"));
+            return;
+        }
+    }
+
+    // Insert block reference — INSERT lives on <name>-TIN so layer toggle hides the whole mesh
+    let mut ins = Insert::new(block_name.clone(), Vector3::new(0.0, 0.0, 0.0));
+    ins.common.layer = format!("{surface_name}-TIN");
+    let ins_handle = host.add_entity(EntityType::Insert(ins));
+
+    // Tag INSERT with TINSURFACE XDATA
+    let mut rec = ExtendedDataRecord::new("TINSURFACE");
+    rec.values.push(XDataValue::String(surface_name.clone()));
+    rec.values.push(XDataValue::Integer16(0i16));
+    host.write_record(ins_handle, rec);
+
+    host.end_undo_group();
+
+    host.push_info(&format!(
+        "_TIN_POST: surface '{surface_name}' created — {} triangles. Use TIN_STYLE to add contours.",
+        faces.len()
+    ));
 }
 
 // ── TIN_LAYERS ────────────────────────────────────────────────────────────────
@@ -1223,7 +1234,7 @@ impl InteractiveCommand for TinClearCommand {
 std::thread_local! {
     static TIN_CLEAR_TARGETS: std::cell::RefCell<Vec<String>> =
         std::cell::RefCell::new(Vec::new());
-    static TIN_STYLE_RESULT: std::cell::RefCell<Option<(String, usize)>> =
+    static TIN_STYLE_RESULT: std::cell::RefCell<Option<(String, usize, f64, usize)>> =
         std::cell::RefCell::new(None);
 }
 
@@ -1241,7 +1252,7 @@ fn cmd_tin_style(host: &mut dyn HostApi) {
         .and_then(|rec| rec.values.get(1))
         .and_then(|v| if let XDataValue::Integer16(i) = v { Some(*i as usize) } else { None })
         .unwrap_or(0);
-    TIN_STYLE_RESULT.with(|r| *r.borrow_mut() = None);
+    TIN_STYLE_RESULT.with(|r| { *r.borrow_mut() = None; });
     host.start_interactive(Box::new(TinStyleCommand {
         surfaces: surfaces.iter().map(|(_, n)| n.clone()).collect(),
         first_style,
@@ -1251,10 +1262,104 @@ fn cmd_tin_style(host: &mut dyn HostApi) {
 
 fn cmd_tin_style_apply(host: &mut dyn HostApi) {
     let result = TIN_STYLE_RESULT.with(|r| r.borrow_mut().take());
-    let Some((surface_name, style_idx)) = result else {
+    let Some((surface_name, style_idx, minor_interval, major_every)) = result else {
         host.push_error("_TIN_STYLE_APPLY: no pending style result");
         return;
     };
+
+    let (_, cont_on, _, _) = style_layers(style_idx);
+
+    // Remove existing contour/label entities for this surface
+    let contour_layers = [
+        format!("{surface_name}-CONTOUR-MINOR"),
+        format!("{surface_name}-CONTOUR-MAJOR"),
+        format!("{surface_name}-CONTOUR-LABEL"),
+    ];
+    let mut to_remove: Vec<ocs_plugin_api::host::Handle> = Vec::new();
+    for lname in &contour_layers {
+        let mut off = 0u64;
+        loop {
+            let q = format!(r#"{{"layer":"{lname}","limit":500,"offset":{off}}}"#);
+            let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+            for e in &page.entities {
+                let h = match e {
+                    EntityType::LwPolyline(p) => p.common.handle,
+                    EntityType::Text(t)       => t.common.handle,
+                    EntityType::Line(l)       => l.common.handle,
+                    _ => continue,
+                };
+                to_remove.push(h);
+            }
+            match page.next_offset { Some(n) => off = n, None => break }
+        }
+    }
+    for h in to_remove { host.remove_entity(h); }
+
+    // Generate contours if the new style includes them
+    if cont_on && minor_interval > 0.0 {
+        // Read triangles from the block faces
+        let block_name = format!("GEOTINSRF_{surface_name}");
+        let tin_layer = format!("{surface_name}-TIN");
+        let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
+        let mut z_min = f64::MAX;
+        let mut z_max = f64::MIN;
+        // Faces are inside the block def; query by layer name
+        let mut off = 0u64;
+        loop {
+            let q = format!(r#"{{"type":"3DFACE","layer":"{tin_layer}","limit":500,"offset":{off}}}"#);
+            let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+            for e in &page.entities {
+                if let EntityType::Face3D(f) = e {
+                    let v0 = [f.first_corner.x,  f.first_corner.y,  f.first_corner.z];
+                    let v1 = [f.second_corner.x, f.second_corner.y, f.second_corner.z];
+                    let v2 = [f.third_corner.x,  f.third_corner.y,  f.third_corner.z];
+                    for v in [v0, v1, v2] { z_min = z_min.min(v[2]); z_max = z_max.max(v[2]); }
+                    tris.push([v0, v1, v2]);
+                }
+            }
+            match page.next_offset { Some(n) => off = n, None => break }
+        }
+        let _ = block_name;
+
+        if !tris.is_empty() && z_min < z_max {
+            let eps = 1e-9;
+            let first = (z_min / minor_interval).ceil() * minor_interval;
+            let last  = (z_max / minor_interval).floor() * minor_interval;
+            let mut level = first;
+            let mut idx = 0usize;
+            while level <= last + eps {
+                let is_major = idx % major_every == 0;
+                let layer = if is_major {
+                    format!("{surface_name}-CONTOUR-MAJOR")
+                } else {
+                    format!("{surface_name}-CONTOUR-MINOR")
+                };
+                let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+                for tri in &tris {
+                    if let Some((a, b)) = slice_triangle(tri, level) { segs.push((a, b)); }
+                }
+                for chain in chain_segments(segs) {
+                    if chain.len() < 2 { continue; }
+                    let mut pl = LwPolyline::new();
+                    pl.common.layer = layer.clone();
+                    pl.elevation = level;
+                    pl.vertices = chain.iter().map(|p| LwVertex::from_coords(p[0], p[1])).collect();
+                    host.add_entity(EntityType::LwPolyline(pl));
+                    if is_major {
+                        let (texts, _) = build_contour_labels(&chain, level, 20.0, 0.3, 0);
+                        for txt in texts {
+                            let mut t = txt;
+                            t.common.layer = format!("{surface_name}-CONTOUR-LABEL");
+                            host.add_entity(EntityType::Text(t));
+                        }
+                    }
+                }
+                level += minor_interval;
+                idx += 1;
+            }
+            host.push_info(&format!("_TIN_STYLE_APPLY: contours generated ({} tris, {:.3}m interval)", tris.len(), minor_interval));
+        }
+    }
 
     apply_tin_style(host, &surface_name, style_idx);
 
@@ -1296,6 +1401,22 @@ impl InteractiveCommand for TinStyleCommand {
                 options: STYLE_NAMES.iter().map(|s| s.to_string()).collect(),
                 default_index: self.first_style,
             })
+            .with_control(DialogControl::Number {
+                id: "minor_interval".to_string(),
+                label: "Minor contour interval m (used when style includes contours)".to_string(),
+                default: 0.5,
+                min: Some(0.001),
+                max: None,
+                step: Some(0.25),
+            })
+            .with_control(DialogControl::Number {
+                id: "major_every".to_string(),
+                label: "Major every N minor contours".to_string(),
+                default: 5.0,
+                min: Some(1.0),
+                max: None,
+                step: Some(1.0),
+            })
             .submit_label("Apply"))
     }
 
@@ -1312,8 +1433,16 @@ impl InteractiveCommand for TinStyleCommand {
             Some(DialogValue::Choice { index, .. }) => *index,
             _ => 0,
         };
+        let minor_interval = match values.get("minor_interval") {
+            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
+            _ => 0.5,
+        };
+        let major_every = match values.get("major_every") {
+            Some(DialogValue::Number(v)) if *v >= 1.0 => v.round() as usize,
+            _ => 5,
+        };
         let name = self.surfaces.get(surface_idx).cloned().unwrap_or_default();
-        TIN_STYLE_RESULT.with(|r| *r.borrow_mut() = Some((name, style_idx)));
+        TIN_STYLE_RESULT.with(|r| *r.borrow_mut() = Some((name, style_idx, minor_interval, major_every)));
         CommandStep::Dispatch("_TIN_STYLE_APPLY".to_string())
     }
 }
