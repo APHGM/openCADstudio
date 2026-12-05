@@ -622,6 +622,7 @@ fn ray_ray_hit(a: &EndRay, b: &EndRay, tol: f64) -> Option<[f64;2]> {
 
 // ── Error result ──────────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 pub struct TopoError {
     pub action: &'static str,  // "duplicate"|"crossing"|"apparent"|"zero"
     pub x: f64,
@@ -630,6 +631,7 @@ pub struct TopoError {
     pub detail: String,
 }
 
+#[derive(Clone)]
 pub struct TopoResult {
     pub errors: Vec<TopoError>,
     pub n_objects: usize,
@@ -810,6 +812,13 @@ pub fn place_markers(host: &mut dyn HostApi, result: &TopoResult, marker_size: f
         ins.common.layer = layer.to_string();
         host.add_entity(EntityType::Insert(ins));
     }
+}
+
+pub fn ensure_marker_layers(host: &mut dyn HostApi) {
+    ensure_layer(host, LAYER_DUPLICATE, COLOR_DUPLICATE);
+    ensure_layer(host, LAYER_CROSSING,  COLOR_CROSSING);
+    ensure_layer(host, LAYER_APPARENT,  COLOR_APPARENT);
+    ensure_layer(host, LAYER_ZERO,      COLOR_ZERO);
 }
 
 pub fn ensure_layer(host: &mut dyn HostApi, name: &str, _color: i16) {
