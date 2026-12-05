@@ -97,17 +97,19 @@ impl TopoObj {
 
 // ── Collect objects from OCS document ─────────────────────────────────────────
 
-pub fn collect_objects(host: &mut dyn HostApi) -> Vec<TopoObj> {
+pub fn collect_objects(host: &mut dyn HostApi, layer_filter: &[&str]) -> Vec<TopoObj> {
     let mut objs: Vec<TopoObj> = Vec::new();
     let mut off = 0u64;
     loop {
         let q = format!(r#"{{"limit":2000,"offset":{off}}}"#);
         let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
         for e in &page.entities {
-            // Skip TOPO_ERR layers
             let layer = entity_layer(e);
             if layer.starts_with(LAYER_PREFIX) { continue; }
-
+            if !layer_filter.is_empty() {
+                let name = layer.to_uppercase();
+                if !layer_filter.iter().any(|f| name == f.to_uppercase()) { continue; }
+            }
             if let Some(obj) = entity_to_topo(e) {
                 objs.push(obj);
             }
@@ -657,8 +659,14 @@ pub fn run_check(
     check_apparent: bool,
     check_zero: bool,
     apparent_tol: f64,
+    layers_csv: &str,
 ) -> TopoResult {
-    let objs = collect_objects(host);
+    let filter: Vec<&str> = if layers_csv.trim().is_empty() {
+        vec![]
+    } else {
+        layers_csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+    };
+    let objs = collect_objects(host, &filter);
     let n_objects = objs.len();
 
     // Compute drawing span for sagitta

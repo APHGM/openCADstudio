@@ -2793,6 +2793,7 @@ struct TopoCheckParams {
     zero:       bool,
     apparent_tol: f64,
     marker_size:  f64,
+    layers: String,  // comma-separated layer names; empty = all
 }
 
 std::thread_local! {
@@ -2859,6 +2860,11 @@ impl InteractiveCommand for TopoCheckCommand {
                 max: None,
                 step: Some(0.1),
             })
+            .with_control(DialogControl::Text {
+                id: "layers".to_string(),
+                label: "Layers to check (comma-separated, empty = all layers)".to_string(),
+                default: String::new(),
+            })
             .submit_label("Run Check"))
     }
 
@@ -2873,6 +2879,10 @@ impl InteractiveCommand for TopoCheckCommand {
             Some(DialogValue::Number(v)) => *v,
             _ => def,
         };
+        let txt = |id: &str| match values.get(id) {
+            Some(DialogValue::Text(v)) => v.clone(),
+            _ => String::new(),
+        };
         let params = TopoCheckParams {
             duplicates:   tog("dup"),
             crossings:    tog("cross"),
@@ -2880,6 +2890,7 @@ impl InteractiveCommand for TopoCheckCommand {
             zero:         tog("zero"),
             apparent_tol: num("apparent_tol", 0.1),
             marker_size:  num("marker_size", 0.0),
+            layers:       txt("layers"),
         };
         TOPO_PARAMS.with(|p| *p.borrow_mut() = Some(params));
         self.applied = true;
@@ -2910,6 +2921,7 @@ fn cmd_topo_apply(host: &mut dyn HostApi) {
         p.apparent,
         p.zero,
         p.apparent_tol,
+        &p.layers,
     );
 
     let n_dup   = result.errors.iter().filter(|e| e.action == "duplicate").count();
