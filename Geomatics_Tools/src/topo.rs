@@ -33,6 +33,32 @@ pub const BLOCK_CROSS:   &str = "TOPO_MK_CROSS";
 pub const BLOCK_CIRCLE:  &str = "TOPO_MK_CIRCLE";
 pub const BLOCK_SQUARE:  &str = "TOPO_MK_SQUARE";
 
+// ── OCS → WCS (arbitrary-axis algorithm) ─────────────────────────────────────
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt();
+    if n > 1e-15 { [v[0]/n, v[1]/n, v[2]/n] } else { v }
+}
+
+fn ocs_axes(normal: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ref_ax = if normal[0].abs() < 1.0/64.0 && normal[1].abs() < 1.0/64.0 {
+        [0.0_f64, 1.0, 0.0]
+    } else {
+        [0.0_f64, 0.0, 1.0]
+    };
+    let ax = normalize3(cross3(ref_ax, normal));
+    let ay = cross3(normal, ax);
+    (ax, ay)
+}
+
+fn ocs_to_wcs_xy(ox: f64, oy: f64, elev: f64, ax: [f64;3], ay: [f64;3], n: [f64;3]) -> [f64; 2] {
+    [ox*ax[0]+oy*ay[0]+elev*n[0], ox*ax[1]+oy*ay[1]+elev*n[1]]
+}
+
 // ── Geometry helpers ──────────────────────────────────────────────────────────
 
 fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -160,10 +186,17 @@ fn entity_to_topo(e: &EntityType) -> Option<TopoObj> {
             })
         }
         EntityType::LwPolyline(pl) => {
+            if pl.vertices.len() < 2 { return None; }
+            // Transform OCS vertices to WCS using the polyline's normal and elevation.
+            let n = [pl.normal.x, pl.normal.y, pl.normal.z];
+            let elev = pl.elevation;
+            let (ax, ay) = ocs_axes(n);
             let chain: Vec<[f64; 3]> = pl.vertices.iter()
-                .map(|v| [v.location.x, v.location.y, v.bulge])
+                .map(|v| {
+                    let wxy = ocs_to_wcs_xy(v.location.x, v.location.y, elev, ax, ay, n);
+                    [wxy[0], wxy[1], v.bulge]
+                })
                 .collect();
-            if chain.len() < 2 { return None; }
             let marker = TopoObj::midpoint(&chain);
             Some(TopoObj {
                 handle: format!("{:?}", pl.common.handle),
