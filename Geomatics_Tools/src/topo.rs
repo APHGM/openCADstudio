@@ -787,12 +787,7 @@ fn draw_square(host: &mut dyn HostApi, x: f64, y: f64, s: f64, layer: &str) {
 
 // ── Block-based marker creation ───────────────────────────────────────────────
 
-const LAYER_SCRATCH: &str = "TOPO_MK_SCRATCH";
-
 pub fn ensure_marker_blocks(host: &mut dyn HostApi) {
-    // Create a scratch layer to hold the temporary geometry copies that BlockCreate
-    // leaves behind when erase_originals is false. erase_markers cleans this layer.
-    ensure_layer(host, LAYER_SCRATCH, 0);
     build_block(host, BLOCK_DIAMOND, block_diamond_entities());
     build_block(host, BLOCK_CROSS,   block_cross_entities());
     build_block(host, BLOCK_CIRCLE,  block_circle_entities());
@@ -802,11 +797,13 @@ pub fn ensure_marker_blocks(host: &mut dyn HostApi) {
 fn build_block(host: &mut dyn HostApi, name: &str, entities: Vec<EntityType>) {
     let _ = host.table_operation(TableOperation::BlockDelete { name: name.to_string() });
     let handles: Vec<_> = entities.into_iter().map(|e| host.add_entity(e)).collect();
+    // erase_originals: true — geometry moves into block def; dispatch 1 commits
+    // the block defs before dispatch 2 (place_insert_markers) places INSERTs.
     let _ = host.table_operation(TableOperation::BlockCreate {
         name: name.to_string(),
         entities: handles,
         base_point: [0.0, 0.0, 0.0],
-        erase_originals: false,
+        erase_originals: true,
         description: Some(format!("TOPO marker: {name}")),
     });
 }
@@ -820,7 +817,7 @@ fn block_diamond_entities() -> Vec<EntityType> {
         LwVertex::from_coords(0.0, -0.5),
         LwVertex::from_coords(-0.5, 0.0),
     ];
-    pl.common.layer = LAYER_SCRATCH.to_string();
+    pl.common.layer = "0".to_string();
     pl.common.color = Color::ByBlock;
     vec![EntityType::LwPolyline(pl)]
 }
@@ -830,12 +827,12 @@ fn block_cross_entities() -> Vec<EntityType> {
     let mut l1 = Line::new();
     l1.start = Vector3::new(-0.45, -0.45, 0.0);
     l1.end   = Vector3::new( 0.45,  0.45, 0.0);
-    l1.common.layer = LAYER_SCRATCH.to_string();
+    l1.common.layer = "0".to_string();
     l1.common.color = Color::ByBlock;
     let mut l2 = Line::new();
     l2.start = Vector3::new(-0.45,  0.45, 0.0);
     l2.end   = Vector3::new( 0.45, -0.45, 0.0);
-    l2.common.layer = LAYER_SCRATCH.to_string();
+    l2.common.layer = "0".to_string();
     l2.common.color = Color::ByBlock;
     vec![EntityType::Line(l1), EntityType::Line(l2)]
 }
@@ -845,7 +842,7 @@ fn block_circle_entities() -> Vec<EntityType> {
     let mut c = Circle::new();
     c.center = Vector3::new(0.0, 0.0, 0.0);
     c.radius = 0.45;
-    c.common.layer = LAYER_SCRATCH.to_string();
+    c.common.layer = "0".to_string();
     c.common.color = Color::ByBlock;
     vec![EntityType::Circle(c)]
 }
@@ -859,7 +856,7 @@ fn block_square_entities() -> Vec<EntityType> {
         LwVertex::from_coords( 0.4,  0.4),
         LwVertex::from_coords(-0.4,  0.4),
     ];
-    pl.common.layer = LAYER_SCRATCH.to_string();
+    pl.common.layer = "0".to_string();
     pl.common.color = Color::ByBlock;
     vec![EntityType::LwPolyline(pl)]
 }
@@ -914,7 +911,7 @@ pub fn ensure_layer(host: &mut dyn HostApi, name: &str, _color: i16) {
 }
 
 pub fn erase_markers(host: &mut dyn HostApi) {
-    for layer in &[LAYER_DUPLICATE, LAYER_CROSSING, LAYER_APPARENT, LAYER_ZERO, LAYER_SCRATCH] {
+    for layer in &[LAYER_DUPLICATE, LAYER_CROSSING, LAYER_APPARENT, LAYER_ZERO] {
         let mut off = 0u64;
         loop {
             let q = format!(r#"{{"layer":"{layer}","limit":500,"offset":{off}}}"#);
