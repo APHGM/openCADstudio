@@ -2796,10 +2796,6 @@ struct TopoCheckParams {
 std::thread_local! {
     static TOPO_PARAMS: std::cell::RefCell<Option<TopoCheckParams>> =
         std::cell::RefCell::new(None);
-    static TOPO_PENDING: std::cell::RefCell<Option<(topo::TopoResult, f64, String)>> =
-        std::cell::RefCell::new(None);
-    static TOPO_OFFSET: std::cell::RefCell<usize> =
-        std::cell::RefCell::new(0);
 }
 
 fn cmd_topo_check(host: &mut dyn HostApi) {
@@ -2887,8 +2883,6 @@ impl InteractiveCommand for TopoCheckCommand {
     }
 }
 
-const TOPO_BATCH_SIZE: usize = 50;
-
 fn cmd_topo_apply(host: &mut dyn HostApi) {
     let params = TOPO_PARAMS.with(|p| p.borrow_mut().take());
     let Some(p) = params else {
@@ -2898,7 +2892,6 @@ fn cmd_topo_apply(host: &mut dyn HostApi) {
 
     host.push_info("TOPO_CHECK: scanning document…");
     topo::erase_markers(host);
-    topo::ensure_marker_blocks(host);
 
     let result = topo::run_check(
         host,
@@ -2914,71 +2907,24 @@ fn cmd_topo_apply(host: &mut dyn HostApi) {
     let n_app   = result.errors.iter().filter(|e| e.action == "apparent").count();
     let n_zero  = result.errors.iter().filter(|e| e.action == "zero").count();
 
+    if result.errors.is_empty() {
+        host.push_info(&format!(
+            "TOPO_CHECK: {} objects scanned — no errors found.", result.n_objects
+        ));
+        return;
+    }
+
+    topo::place_markers(host, &result, p.marker_size);
+
     host.push_info(&format!(
         "TOPO_CHECK: {} objects — {} duplicate, {} crossing, {} apparent, {} zero-length. \
-         Placing markers…",
+         Markers on TOPO_ERR_* layers. Run TOPO_CLEAR to remove.",
         result.n_objects, n_dup, n_cross, n_app, n_zero
     ));
-
-    if result.errors.is_empty() {
-        host.push_info("TOPO_CHECK: no errors found.");
-        return;
-    }
-
-    topo::ensure_marker_layers(host);
-
-    // Store result + kick off batched placement
-    let ms = p.marker_size;
-    TOPO_PENDING.with(|slot| *slot.borrow_mut() = Some((result, ms, String::new())));
-    TOPO_OFFSET.with(|o| *o.borrow_mut() = 0);
-
-    // Dispatch first batch immediately (host accepts Dispatch in fn commands via run_command)
-    cmd_topo_batch(host);
 }
 
-fn cmd_topo_batch(host: &mut dyn HostApi) {
-    let pending = TOPO_PENDING.with(|p| p.borrow().clone());
-    let Some((result, marker_size, _)) = pending else { return; };
-
-    let offset = TOPO_OFFSET.with(|o| *o.borrow());
-    let errors = &result.errors;
-
-    if offset >= errors.len() {
-        TOPO_PENDING.with(|p| *p.borrow_mut() = None);
-        host.push_info("TOPO_CHECK: markers placed. Run TOPO_CLEAR to remove.");
-        return;
-    }
-
-    let size = if marker_size > 0.0 { marker_size } else { (result.span * 0.01).max(1e-3) };
-    let end = (offset + TOPO_BATCH_SIZE).min(errors.len());
-
-    for err in &errors[offset..end] {
-        let (layer, block) = match err.action {
-            "duplicate" => (topo::LAYER_DUPLICATE, topo::BLOCK_DIAMOND),
-            "crossing"  => (topo::LAYER_CROSSING,  topo::BLOCK_CROSS),
-            "apparent"  => (topo::LAYER_APPARENT,  topo::BLOCK_CIRCLE),
-            "zero"      => (topo::LAYER_ZERO,      topo::BLOCK_SQUARE),
-            _           => continue,
-        };
-        let _ = size;
-        let mut ins = ocs_plugin_api::host::document::entities::Insert::new(
-            block.to_string(),
-            ocs_plugin_api::host::document::Vector3::new(err.x, err.y, 0.0),
-        );
-        ins.common.layer = layer.to_string();
-        host.add_entity(ocs_plugin_api::host::document::EntityType::Insert(ins));
-    }
-
-    TOPO_OFFSET.with(|o| *o.borrow_mut() = end);
-
-    if end < errors.len() {
-        let _ = host.run_command(ocs_plugin_api::host::CommandRequest::RunQuiet {
-            line: "_TOPO_BATCH\n".to_string(),
-        });
-    } else {
-        TOPO_PENDING.with(|p| *p.borrow_mut() = None);
-        host.push_info("TOPO_CHECK: markers placed. Run TOPO_CLEAR to remove.");
-    }
+fn cmd_topo_batch(_host: &mut dyn HostApi) {
+    // No longer used — kept so the dispatch entry compiles.
 }
 
 fn cmd_topo_clear(host: &mut dyn HostApi) {

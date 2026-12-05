@@ -5,10 +5,10 @@
 /// marker blocks on TOPO_ERR_* layers without touching the source geometry.
 
 use std::collections::HashMap;
-use ocs_plugin_api::host::{HostApi, TableOperation};
+use ocs_plugin_api::host::HostApi;
 use ocs_plugin_api::host::document::{
     EntityType,
-    entities::{Insert, LwPolyline, LwVertex},
+    entities::{LwPolyline, LwVertex},
     types::{Color, Vector3},
 };
 
@@ -28,10 +28,6 @@ pub const LAYER_CROSSING:  &str = "TOPO_ERR_CROSSING";
 pub const LAYER_APPARENT:  &str = "TOPO_ERR_APPARENT";
 pub const LAYER_ZERO:      &str = "TOPO_ERR_ZERO_LENGTH";
 
-pub const BLOCK_DIAMOND: &str = "TOPO_MK_DIAMOND";
-pub const BLOCK_CROSS:   &str = "TOPO_MK_CROSS";
-pub const BLOCK_CIRCLE:  &str = "TOPO_MK_CIRCLE";
-pub const BLOCK_SQUARE:  &str = "TOPO_MK_SQUARE";
 
 // ── Geometry helpers ──────────────────────────────────────────────────────────
 
@@ -700,118 +696,78 @@ fn action_order(a: &str) -> u8 {
 }
 
 // ── Place markers in OCS document ────────────────────────────────────────────
-
-pub fn ensure_marker_blocks(host: &mut dyn HostApi) {
-    // Create the four marker block definitions.
-    // Each is a tiny LwPolyline / Lines inside a block.
-    // We use BlockCreate with pre-built entities.
-
-    build_block(host, BLOCK_DIAMOND, make_diamond());
-    build_block(host, BLOCK_CROSS,   make_cross());
-    build_block(host, BLOCK_CIRCLE,  make_circle());
-    build_block(host, BLOCK_SQUARE,  make_square());
-}
-
-fn build_block(host: &mut dyn HostApi, name: &str, entities: Vec<EntityType>) {
-    // Delete old definition first
-    let _ = host.table_operation(TableOperation::BlockDelete { name: name.to_string() });
-    let _ = host.table_operation(TableOperation::BlockCreate {
-        name: name.to_string(),
-        entities: vec![],  // start empty, add entities separately
-        base_point: [0.0, 0.0, 0.0],
-        erase_originals: false,
-        description: None,
-    });
-    // Add entities to block via add_entities — OCS places them in model space
-    // but we capture their handles. Unfortunately the plugin API's BlockCreate
-    // is the only route: we build entities first, get handles, then create block.
-    // Workaround: add to modelspace, capture handles, block-create, erase originals.
-    let handles: Vec<_> = entities.into_iter()
-        .map(|e| host.add_entity(e))
-        .collect();
-    let _ = host.table_operation(TableOperation::BlockCreate {
-        name: name.to_string(),
-        entities: handles,
-        base_point: [0.0, 0.0, 0.0],
-        erase_originals: true,
-        description: Some(format!("Topology marker: {name}")),
-    });
-}
-
-fn make_diamond() -> Vec<EntityType> {
-    let mut pl = LwPolyline::new();
-    pl.is_closed = true;
-    pl.vertices = vec![
-        LwVertex::from_coords(0.0,  0.5),
-        LwVertex::from_coords(0.5,  0.0),
-        LwVertex::from_coords(0.0, -0.5),
-        LwVertex::from_coords(-0.5, 0.0),
-    ];
-    pl.common.layer = "0".to_string();
-    pl.common.color = Color::ByBlock;
-    vec![EntityType::LwPolyline(pl)]
-}
-
-fn make_cross() -> Vec<EntityType> {
-    use ocs_plugin_api::host::document::entities::Line;
-    let mut l1 = Line::new();
-    l1.start = Vector3::new(-0.45, -0.45, 0.0);
-    l1.end   = Vector3::new( 0.45,  0.45, 0.0);
-    l1.common.layer = "0".to_string();
-    l1.common.color = Color::ByBlock;
-    let mut l2 = Line::new();
-    l2.start = Vector3::new(-0.45,  0.45, 0.0);
-    l2.end   = Vector3::new( 0.45, -0.45, 0.0);
-    l2.common.layer = "0".to_string();
-    l2.common.color = Color::ByBlock;
-    vec![EntityType::Line(l1), EntityType::Line(l2)]
-}
-
-fn make_circle() -> Vec<EntityType> {
-    use ocs_plugin_api::host::document::entities::Circle;
-    let mut c = Circle::new();
-    c.center = Vector3::new(0.0, 0.0, 0.0);
-    c.radius = 0.45;
-    c.common.layer = "0".to_string();
-    c.common.color = Color::ByBlock;
-    vec![EntityType::Circle(c)]
-}
-
-fn make_square() -> Vec<EntityType> {
-    let mut pl = LwPolyline::new();
-    pl.is_closed = true;
-    pl.vertices = vec![
-        LwVertex::from_coords(-0.4, -0.4),
-        LwVertex::from_coords( 0.4, -0.4),
-        LwVertex::from_coords( 0.4,  0.4),
-        LwVertex::from_coords(-0.4,  0.4),
-    ];
-    pl.common.layer = "0".to_string();
-    pl.common.color = Color::ByBlock;
-    vec![EntityType::LwPolyline(pl)]
-}
+// Draws shapes directly (no INSERT blocks) so all markers render immediately.
 
 pub fn place_markers(host: &mut dyn HostApi, result: &TopoResult, marker_size: f64) {
-    ensure_layer(host, LAYER_DUPLICATE, COLOR_DUPLICATE);
-    ensure_layer(host, LAYER_CROSSING,  COLOR_CROSSING);
-    ensure_layer(host, LAYER_APPARENT,  COLOR_APPARENT);
-    ensure_layer(host, LAYER_ZERO,      COLOR_ZERO);
+    ensure_marker_layers(host);
 
-    let size = if marker_size > 0.0 { marker_size } else { (result.span * 0.01).max(1e-3) };
+    let s = if marker_size > 0.0 { marker_size * 0.5 }
+            else { (result.span * 0.003).max(1e-3) };
 
     for err in &result.errors {
-        let (layer, block) = match err.action {
-            "duplicate" => (LAYER_DUPLICATE, BLOCK_DIAMOND),
-            "crossing"  => (LAYER_CROSSING,  BLOCK_CROSS),
-            "apparent"  => (LAYER_APPARENT,  BLOCK_CIRCLE),
-            "zero"      => (LAYER_ZERO,      BLOCK_SQUARE),
-            _           => continue,
-        };
-        let _ = size; // scale applied via block unit geometry
-        let mut ins = Insert::new(block.to_string(), Vector3::new(err.x, err.y, 0.0));
-        ins.common.layer = layer.to_string();
-        host.add_entity(EntityType::Insert(ins));
+        match err.action {
+            "duplicate" => draw_diamond(host, err.x, err.y, s, LAYER_DUPLICATE),
+            "crossing"  => draw_cross  (host, err.x, err.y, s, LAYER_CROSSING),
+            "apparent"  => draw_circle (host, err.x, err.y, s, LAYER_APPARENT),
+            "zero"      => draw_square (host, err.x, err.y, s, LAYER_ZERO),
+            _ => {}
+        }
     }
+}
+
+fn draw_diamond(host: &mut dyn HostApi, x: f64, y: f64, s: f64, layer: &str) {
+    let mut pl = LwPolyline::new();
+    pl.is_closed = true;
+    pl.vertices = vec![
+        LwVertex::from_coords(x,     y + s),
+        LwVertex::from_coords(x + s, y),
+        LwVertex::from_coords(x,     y - s),
+        LwVertex::from_coords(x - s, y),
+    ];
+    pl.common.layer = layer.to_string();
+    pl.common.color = Color::from_index(COLOR_DUPLICATE);
+    host.add_entity(EntityType::LwPolyline(pl));
+}
+
+fn draw_cross(host: &mut dyn HostApi, x: f64, y: f64, s: f64, layer: &str) {
+    use ocs_plugin_api::host::document::entities::Line;
+    let mut l1 = Line::new();
+    l1.start = Vector3::new(x - s, y - s, 0.0);
+    l1.end   = Vector3::new(x + s, y + s, 0.0);
+    l1.common.layer = layer.to_string();
+    l1.common.color = Color::from_index(COLOR_CROSSING);
+    host.add_entity(EntityType::Line(l1));
+
+    let mut l2 = Line::new();
+    l2.start = Vector3::new(x - s, y + s, 0.0);
+    l2.end   = Vector3::new(x + s, y - s, 0.0);
+    l2.common.layer = layer.to_string();
+    l2.common.color = Color::from_index(COLOR_CROSSING);
+    host.add_entity(EntityType::Line(l2));
+}
+
+fn draw_circle(host: &mut dyn HostApi, x: f64, y: f64, s: f64, layer: &str) {
+    use ocs_plugin_api::host::document::entities::Circle;
+    let mut c = Circle::new();
+    c.center = Vector3::new(x, y, 0.0);
+    c.radius = s;
+    c.common.layer = layer.to_string();
+    c.common.color = Color::from_index(COLOR_APPARENT);
+    host.add_entity(EntityType::Circle(c));
+}
+
+fn draw_square(host: &mut dyn HostApi, x: f64, y: f64, s: f64, layer: &str) {
+    let mut pl = LwPolyline::new();
+    pl.is_closed = true;
+    pl.vertices = vec![
+        LwVertex::from_coords(x - s, y - s),
+        LwVertex::from_coords(x + s, y - s),
+        LwVertex::from_coords(x + s, y + s),
+        LwVertex::from_coords(x - s, y + s),
+    ];
+    pl.common.layer = layer.to_string();
+    pl.common.color = Color::from_index(COLOR_ZERO);
+    host.add_entity(EntityType::LwPolyline(pl));
 }
 
 pub fn ensure_marker_layers(host: &mut dyn HostApi) {
