@@ -2972,10 +2972,10 @@ fn cmd_topo_clear(host: &mut dyn HostApi) {
 // ── Layer utility commands ────────────────────────────────────────────────────
 
 fn cmd_layers_off(host: &mut dyn HostApi) {
-    // Turn off all layers except the current one.
-    // OCS protects the current layer from being turned off via "-LAYER OFF *".
+    // "-LAYER OFF *" prompts "Current layer will be turned off, continue? <Yes>:"
+    // Send N to skip turning off the current layer.
     let _ = host.run_command(ocs_plugin_api::host::CommandRequest::RunQuiet {
-        line: "-LAYER\nOFF\n*\n\n".to_string(),
+        line: "-LAYER\nOFF\n*\nN\n\n".to_string(),
     });
     host.push_info("1: all layers off (current layer stays on).");
 }
