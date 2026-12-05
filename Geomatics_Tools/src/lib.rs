@@ -11,7 +11,7 @@ use ocs_plugin_api::host::document::{
     EntityType,
     entities::{
         Face3D, Insert, LwPolyline, LwVertex, Text, TextHorizontalAlignment, TextVerticalAlignment,
-        RasterImage, ImageDisplayFlags,
+        RasterImage, ImageDisplayFlags, Polyline3D, Vertex3DPolyline,
     },
     types::Vector3,
 };
@@ -33,7 +33,7 @@ static MANIFEST: PluginManifest = PluginManifest {
     api_version: ApiVersion::CURRENT,
     ribbon_order: 91,
     xdata_apps: &["TINSURFACE"],
-    command_prefixes: &["TIN_", "GEO_", "TOPO_", "_TOPO_", "1", "2"],
+    command_prefixes: &["TIN_", "GEO_", "TOPO_", "_TOPO_", "LW_", "1", "2"],
 };
 
 // ── Ribbon ────────────────────────────────────────────────────────────────────
@@ -191,6 +191,7 @@ impl BuiltinPlugin for SurfacePlugin {
             "TOPO_CLEAR"          => { cmd_topo_clear(host);        true }
             "1"                   => { cmd_layers_off(host);        true }
             "2"                   => { cmd_layers_on(host);         true }
+            "LW_3D"               => { cmd_lw_to_3d(host);          true }
             _ => false,
         }
     }
@@ -2994,4 +2995,118 @@ fn cmd_layers_on(host: &mut dyn HostApi) {
         line: "-LAYER\nON\n*\n\n".to_string(),
     });
     host.push_info("2: all layers turned on.");
+}
+
+// ── LW_3D — convert LWPOLYLINEs to 3D polylines ──────────────────────────────
+
+fn lw_arc_intermediate(p1: [f64; 2], p2: [f64; 2], bulge: f64) -> Vec<[f64; 2]> {
+    let dx = p2[0] - p1[0];
+    let dy = p2[1] - p1[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-9 { return vec![]; }
+    let th = 4.0 * bulge.atan();           // signed included angle
+    let h = (len / 2.0) / (th / 2.0).tan();
+    let mx = (p1[0] + p2[0]) / 2.0;
+    let my = (p1[1] + p2[1]) / 2.0;
+    let cx = mx + h * (-dy / len);
+    let cy = my + h * (dx / len);
+    let r = ((cx - p1[0]).powi(2) + (cy - p1[1]).powi(2)).sqrt();
+    let a0 = (p1[1] - cy).atan2(p1[0] - cx);
+    let n = ((th.abs() / (std::f64::consts::PI / 36.0)).ceil() as usize).max(2);
+    (1..n).map(|k| {
+        let a = a0 + th * (k as f64 / n as f64);
+        [cx + r * a.cos(), cy + r * a.sin()]
+    }).collect()
+}
+
+// Arbitrary-axis algorithm: build OCS x-axis from extrusion normal.
+fn ocs_axes(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let world_y = [0.0_f64, 1.0, 0.0];
+    let world_z = [0.0_f64, 0.0, 1.0];
+    let ref_ax = if n[0].abs() < 1.0 / 64.0 && n[1].abs() < 1.0 / 64.0 { world_y } else { world_z };
+    let ax = cross(ref_ax, n);
+    let ax = normalize(ax);
+    let ay = cross(n, ax);
+    (ax, ay)
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]]
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0]*v[0] + v[1]*v[1] + v[2]*v[2]).sqrt();
+    if len < 1e-15 { v } else { [v[0]/len, v[1]/len, v[2]/len] }
+}
+
+fn ocs_to_wcs(xy: [f64; 2], elev: f64, ax: [f64; 3], ay: [f64; 3], n: [f64; 3]) -> [f64; 3] {
+    [
+        xy[0]*ax[0] + xy[1]*ay[0] + elev*n[0],
+        xy[0]*ax[1] + xy[1]*ay[1] + elev*n[1],
+        xy[0]*ax[2] + xy[1]*ay[2] + elev*n[2],
+    ]
+}
+
+fn cmd_lw_to_3d(host: &mut dyn HostApi) {
+    let mut converted = 0usize;
+    let mut to_delete: Vec<ocs_plugin_api::host::Handle> = Vec::new();
+    // Collect all LwPolylines, convert, queue originals for deletion.
+    let mut off = 0u64;
+    loop {
+        let q = format!(r#"{{"type":"LwPolyline","limit":500,"offset":{off}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            let EntityType::LwPolyline(pl) = e else { continue };
+            if pl.vertices.len() < 2 { continue; }
+
+            let elev = pl.elevation;
+            let n = [pl.normal.x, pl.normal.y, pl.normal.z];
+            let (ax, ay) = ocs_axes(n);
+            let closed = pl.is_closed;
+            let nv = pl.vertices.len();
+
+            // Build OCS 2D point list with arc tessellation.
+            let mut ocs_pts: Vec<[f64; 2]> = Vec::new();
+            for k in 0..nv {
+                let v = &pl.vertices[k];
+                let p1 = [v.location.x, v.location.y];
+                ocs_pts.push(p1);
+                let bulge = v.bulge;
+                if bulge != 0.0 && (closed || k + 1 < nv) {
+                    let p2_v = &pl.vertices[(k + 1) % nv];
+                    let p2 = [p2_v.location.x, p2_v.location.y];
+                    for mid in lw_arc_intermediate(p1, p2, bulge) {
+                        ocs_pts.push(mid);
+                    }
+                }
+            }
+
+            // Convert OCS 2D → WCS 3D.
+            let wcs_pts: Vec<[f64; 3]> = ocs_pts.iter()
+                .map(|&p| ocs_to_wcs(p, elev, ax, ay, n))
+                .collect();
+
+            if wcs_pts.len() < 2 { continue; }
+
+            // Build Polyline3D entity.
+            let mut pl3d = Polyline3D::new();
+            pl3d.common.layer = pl.common.layer.clone();
+            pl3d.common.color = pl.common.color.clone();
+            pl3d.flags.closed = closed;
+            pl3d.flags.is_3d = true;
+            pl3d.vertices = wcs_pts.iter()
+                .map(|&p| Vertex3DPolyline::new(Vector3::new(p[0], p[1], p[2])))
+                .collect();
+
+            let handle = pl.common.handle;
+            host.add_entity(EntityType::Polyline3D(pl3d));
+            to_delete.push(handle);
+            converted += 1;
+        }
+        match page.next_offset { Some(n) => off = n, None => break }
+    }
+    for h in to_delete {
+        host.remove_entity(h);
+    }
+    host.push_info(&format!("LW_3D: {converted} LWPOLYLINE(s) converted to 3D polylines."));
 }
