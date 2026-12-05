@@ -701,8 +701,23 @@ fn action_order(a: &str) -> u8 {
 pub fn place_markers(host: &mut dyn HostApi, result: &TopoResult, marker_size: f64) {
     ensure_marker_layers(host);
 
-    let s = if marker_size > 0.0 { marker_size * 0.5 }
-            else { (result.span * 0.003).max(1e-3) };
+    // Auto size: use 75th-percentile distance from error centroid × 0.05.
+    // Computing from error positions (not drawing span) avoids being inflated
+    // by entities placed far from the actual geometry (e.g. title blocks at origin
+    // while survey data sits at large Easting/Northing coordinates).
+    let s = if marker_size > 0.0 {
+        marker_size * 0.5
+    } else {
+        let n = result.errors.len() as f64;
+        let mx = result.errors.iter().map(|e| e.x).sum::<f64>() / n;
+        let my = result.errors.iter().map(|e| e.y).sum::<f64>() / n;
+        let mut dists: Vec<f64> = result.errors.iter()
+            .map(|e| ((e.x - mx).powi(2) + (e.y - my).powi(2)).sqrt())
+            .collect();
+        dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p75 = dists[(dists.len() * 3 / 4).min(dists.len() - 1)];
+        (p75 * 0.05).max(1e-3)
+    };
 
     for err in &result.errors {
         match err.action {
