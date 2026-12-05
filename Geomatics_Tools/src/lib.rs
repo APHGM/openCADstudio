@@ -33,7 +33,7 @@ static MANIFEST: PluginManifest = PluginManifest {
     api_version: ApiVersion::CURRENT,
     ribbon_order: 91,
     xdata_apps: &["TINSURFACE"],
-    command_prefixes: &["TIN_", "GEO_", "TOPO_", "_TOPO_", "LW_", "1", "2"],
+    command_prefixes: &["TIN_", "GEO_", "TOPO_", "_TOPO_", "LW_", "_LW_", "1", "2"],
 };
 
 // ── Ribbon ────────────────────────────────────────────────────────────────────
@@ -191,7 +191,8 @@ impl BuiltinPlugin for SurfacePlugin {
             "TOPO_CLEAR"          => { cmd_topo_clear(host);        true }
             "1"                   => { cmd_layers_off(host);        true }
             "2"                   => { cmd_layers_on(host);         true }
-            "LW_3D"               => { cmd_lw_to_3d(host);          true }
+            "LW_3D"               => { cmd_lw_start(host);          true }
+            "_LW_3D_RUN"          => { cmd_lw_to_3d(host);          true }
             _ => false,
         }
     }
@@ -2999,6 +3000,43 @@ fn cmd_layers_on(host: &mut dyn HostApi) {
 
 // ── LW_3D — convert LWPOLYLINEs to 3D polylines ──────────────────────────────
 
+std::thread_local! {
+    static LW_DELETE_ORIGINALS: std::cell::Cell<bool> = std::cell::Cell::new(true);
+}
+
+struct Lw3dDialogCommand;
+impl InteractiveCommand for Lw3dDialogCommand {
+    fn prompt(&self) -> String { String::new() }
+    fn on_point(&mut self, _: [f64; 3]) -> CommandStep { CommandStep::Done }
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        Some(DialogDef::new("Convert LWPOLYLINEs to 3D Polylines")
+            .with_control(DialogControl::InfoText {
+                text: "Convert all LWPOLYLINEs to 3D polylines (arc segments tessellated to ~5° chords, OCS→WCS transform applied).".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::Choice {
+                id: "del".to_string(),
+                label: "Delete original LWPOLYLINEs after conversion".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                default_index: 0,
+            })
+            .submit_label("Convert"))
+    }
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        let values = match response {
+            DialogResponse::Cancelled => return CommandStep::Cancel,
+            DialogResponse::Submitted(v) => v,
+        };
+        let delete = matches!(values.get("del"), Some(DialogValue::Choice { index: 0, .. }));
+        LW_DELETE_ORIGINALS.with(|c| c.set(delete));
+        CommandStep::Dispatch("_LW_3D_RUN".to_string())
+    }
+}
+
+fn cmd_lw_start(host: &mut dyn HostApi) {
+    host.start_interactive(Box::new(Lw3dDialogCommand));
+}
+
 fn lw_arc_intermediate(p1: [f64; 2], p2: [f64; 2], bulge: f64) -> Vec<[f64; 2]> {
     let dx = p2[0] - p1[0];
     let dy = p2[1] - p1[1];
@@ -3048,6 +3086,7 @@ fn ocs_to_wcs(xy: [f64; 2], elev: f64, ax: [f64; 3], ay: [f64; 3], n: [f64; 3]) 
 }
 
 fn cmd_lw_to_3d(host: &mut dyn HostApi) {
+    let delete_originals = LW_DELETE_ORIGINALS.with(|c| c.get());
     let mut converted = 0usize;
     let mut to_delete: Vec<ocs_plugin_api::host::Handle> = Vec::new();
     // Collect all LwPolylines, convert, queue originals for deletion.
@@ -3105,8 +3144,11 @@ fn cmd_lw_to_3d(host: &mut dyn HostApi) {
         }
         match page.next_offset { Some(n) => off = n, None => break }
     }
-    for h in to_delete {
-        host.remove_entity(h);
+    if delete_originals {
+        for h in to_delete {
+            host.remove_entity(h);
+        }
     }
-    host.push_info(&format!("LW_3D: {converted} LWPOLYLINE(s) converted to 3D polylines."));
+    let del_note = if delete_originals { ", originals deleted" } else { ", originals kept" };
+    host.push_info(&format!("LW_3D: {converted} LWPOLYLINE(s) converted to 3D polylines{del_note}."));
 }
