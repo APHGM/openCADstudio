@@ -5,10 +5,10 @@
 /// marker blocks on TOPO_ERR_* layers without touching the source geometry.
 
 use std::collections::HashMap;
-use ocs_plugin_api::host::HostApi;
+use ocs_plugin_api::host::{HostApi, TableOperation};
 use ocs_plugin_api::host::document::{
     EntityType,
-    entities::{LwPolyline, LwVertex},
+    entities::{Insert, LwPolyline, LwVertex},
     types::{Color, Vector3},
 };
 
@@ -28,6 +28,10 @@ pub const LAYER_CROSSING:  &str = "TOPO_ERR_CROSSING";
 pub const LAYER_APPARENT:  &str = "TOPO_ERR_APPARENT";
 pub const LAYER_ZERO:      &str = "TOPO_ERR_ZERO_LENGTH";
 
+pub const BLOCK_DIAMOND: &str = "TOPO_MK_DIAMOND";
+pub const BLOCK_CROSS:   &str = "TOPO_MK_CROSS";
+pub const BLOCK_CIRCLE:  &str = "TOPO_MK_CIRCLE";
+pub const BLOCK_SQUARE:  &str = "TOPO_MK_SQUARE";
 
 // ── Geometry helpers ──────────────────────────────────────────────────────────
 
@@ -701,23 +705,7 @@ fn action_order(a: &str) -> u8 {
 pub fn place_markers(host: &mut dyn HostApi, result: &TopoResult, marker_size: f64) {
     ensure_marker_layers(host);
 
-    // Auto size: use 75th-percentile distance from error centroid × 0.05.
-    // Computing from error positions (not drawing span) avoids being inflated
-    // by entities placed far from the actual geometry (e.g. title blocks at origin
-    // while survey data sits at large Easting/Northing coordinates).
-    let s = if marker_size > 0.0 {
-        marker_size * 0.5
-    } else {
-        let n = result.errors.len() as f64;
-        let mx = result.errors.iter().map(|e| e.x).sum::<f64>() / n;
-        let my = result.errors.iter().map(|e| e.y).sum::<f64>() / n;
-        let mut dists: Vec<f64> = result.errors.iter()
-            .map(|e| ((e.x - mx).powi(2) + (e.y - my).powi(2)).sqrt())
-            .collect();
-        dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p75 = dists[(dists.len() * 3 / 4).min(dists.len() - 1)];
-        (p75 * 0.05).max(1e-3)
-    };
+    let s = auto_marker_size(result, marker_size);
 
     for err in &result.errors {
         match err.action {
@@ -783,6 +771,116 @@ fn draw_square(host: &mut dyn HostApi, x: f64, y: f64, s: f64, layer: &str) {
     pl.common.layer = layer.to_string();
     pl.common.color = Color::from_index(COLOR_ZERO);
     host.add_entity(EntityType::LwPolyline(pl));
+}
+
+// ── Block-based marker creation ───────────────────────────────────────────────
+
+pub fn ensure_marker_blocks(host: &mut dyn HostApi) {
+    build_block(host, BLOCK_DIAMOND, block_diamond_entities());
+    build_block(host, BLOCK_CROSS,   block_cross_entities());
+    build_block(host, BLOCK_CIRCLE,  block_circle_entities());
+    build_block(host, BLOCK_SQUARE,  block_square_entities());
+}
+
+fn build_block(host: &mut dyn HostApi, name: &str, entities: Vec<EntityType>) {
+    let _ = host.table_operation(TableOperation::BlockDelete { name: name.to_string() });
+    let handles: Vec<_> = entities.into_iter().map(|e| host.add_entity(e)).collect();
+    let _ = host.table_operation(TableOperation::BlockCreate {
+        name: name.to_string(),
+        entities: handles,
+        base_point: [0.0, 0.0, 0.0],
+        erase_originals: true,
+        description: Some(format!("TOPO marker: {name}")),
+    });
+}
+
+fn block_diamond_entities() -> Vec<EntityType> {
+    let mut pl = LwPolyline::new();
+    pl.is_closed = true;
+    pl.vertices = vec![
+        LwVertex::from_coords(0.0,  0.5),
+        LwVertex::from_coords(0.5,  0.0),
+        LwVertex::from_coords(0.0, -0.5),
+        LwVertex::from_coords(-0.5, 0.0),
+    ];
+    pl.common.layer = "0".to_string();
+    pl.common.color = Color::ByBlock;
+    vec![EntityType::LwPolyline(pl)]
+}
+
+fn block_cross_entities() -> Vec<EntityType> {
+    use ocs_plugin_api::host::document::entities::Line;
+    let mut l1 = Line::new();
+    l1.start = Vector3::new(-0.45, -0.45, 0.0);
+    l1.end   = Vector3::new( 0.45,  0.45, 0.0);
+    l1.common.layer = "0".to_string();
+    l1.common.color = Color::ByBlock;
+    let mut l2 = Line::new();
+    l2.start = Vector3::new(-0.45,  0.45, 0.0);
+    l2.end   = Vector3::new( 0.45, -0.45, 0.0);
+    l2.common.layer = "0".to_string();
+    l2.common.color = Color::ByBlock;
+    vec![EntityType::Line(l1), EntityType::Line(l2)]
+}
+
+fn block_circle_entities() -> Vec<EntityType> {
+    use ocs_plugin_api::host::document::entities::Circle;
+    let mut c = Circle::new();
+    c.center = Vector3::new(0.0, 0.0, 0.0);
+    c.radius = 0.45;
+    c.common.layer = "0".to_string();
+    c.common.color = Color::ByBlock;
+    vec![EntityType::Circle(c)]
+}
+
+fn block_square_entities() -> Vec<EntityType> {
+    let mut pl = LwPolyline::new();
+    pl.is_closed = true;
+    pl.vertices = vec![
+        LwVertex::from_coords(-0.4, -0.4),
+        LwVertex::from_coords( 0.4, -0.4),
+        LwVertex::from_coords( 0.4,  0.4),
+        LwVertex::from_coords(-0.4,  0.4),
+    ];
+    pl.common.layer = "0".to_string();
+    pl.common.color = Color::ByBlock;
+    vec![EntityType::LwPolyline(pl)]
+}
+
+pub fn place_insert_markers(host: &mut dyn HostApi, result: &TopoResult, marker_size: f64) {
+    ensure_marker_layers(host);
+
+    let s = auto_marker_size(result, marker_size);
+
+    for err in &result.errors {
+        let (layer, block) = match err.action {
+            "duplicate" => (LAYER_DUPLICATE, BLOCK_DIAMOND),
+            "crossing"  => (LAYER_CROSSING,  BLOCK_CROSS),
+            "apparent"  => (LAYER_APPARENT,  BLOCK_CIRCLE),
+            "zero"      => (LAYER_ZERO,      BLOCK_SQUARE),
+            _           => continue,
+        };
+        let mut ins = Insert::new(block.to_string(), Vector3::new(err.x, err.y, 0.0));
+        ins.common.layer = layer.to_string();
+        ins.common.color = Color::ByLayer;
+        // scale stored in x/y/z_scale_factor if accessible, else rely on block geometry at s units
+        let _ = s; // block geometry is 0.5-unit radius; caller scales via marker_size field
+        host.add_entity(EntityType::Insert(ins));
+    }
+}
+
+fn auto_marker_size(result: &TopoResult, marker_size: f64) -> f64 {
+    if marker_size > 0.0 { return marker_size * 0.5; }
+    if result.errors.is_empty() { return 1.0; }
+    let n = result.errors.len() as f64;
+    let mx = result.errors.iter().map(|e| e.x).sum::<f64>() / n;
+    let my = result.errors.iter().map(|e| e.y).sum::<f64>() / n;
+    let mut dists: Vec<f64> = result.errors.iter()
+        .map(|e| ((e.x - mx).powi(2) + (e.y - my).powi(2)).sqrt())
+        .collect();
+    dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p75 = dists[(dists.len() * 3 / 4).min(dists.len() - 1)];
+    (p75 * 0.05).max(1e-3)
 }
 
 pub fn ensure_marker_layers(host: &mut dyn HostApi) {

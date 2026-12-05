@@ -187,7 +187,7 @@ impl BuiltinPlugin for SurfacePlugin {
             "GEO_ABOUT"           => { cmd_geo_about(host);         true }
             "TOPO_CHECK"          => { cmd_topo_check(host);        true }
             "_TOPO_APPLY"         => { cmd_topo_apply(host);        true }
-            "_TOPO_BATCH"         => { cmd_topo_batch(host);        true }
+            "_TOPO_PLACE"         => { cmd_topo_place(host);        true }
             "TOPO_CLEAR"          => { cmd_topo_clear(host);        true }
             "1"                   => { cmd_layers_off(host);        true }
             "2"                   => { cmd_layers_on(host);         true }
@@ -2796,6 +2796,8 @@ struct TopoCheckParams {
 std::thread_local! {
     static TOPO_PARAMS: std::cell::RefCell<Option<TopoCheckParams>> =
         std::cell::RefCell::new(None);
+    static TOPO_RESULT: std::cell::RefCell<Option<(topo::TopoResult, f64)>> =
+        std::cell::RefCell::new(None);
 }
 
 fn cmd_topo_check(host: &mut dyn HostApi) {
@@ -2883,6 +2885,10 @@ impl InteractiveCommand for TopoCheckCommand {
     }
 }
 
+// _TOPO_APPLY: erase old markers, create block definitions, run check,
+// store result in thread-local, then start an interactive command whose
+// on_dialog_response dispatches _TOPO_PLACE. This ensures block definitions
+// are committed before INSERT entities referencing them are placed.
 fn cmd_topo_apply(host: &mut dyn HostApi) {
     let params = TOPO_PARAMS.with(|p| p.borrow_mut().take());
     let Some(p) = params else {
@@ -2892,6 +2898,8 @@ fn cmd_topo_apply(host: &mut dyn HostApi) {
 
     host.push_info("TOPO_CHECK: scanning document…");
     topo::erase_markers(host);
+    // Block definitions committed at end of this dispatch, before _TOPO_PLACE runs.
+    topo::ensure_marker_blocks(host);
 
     let result = topo::run_check(
         host,
@@ -2914,17 +2922,46 @@ fn cmd_topo_apply(host: &mut dyn HostApi) {
         return;
     }
 
-    topo::place_markers(host, &result, p.marker_size);
-
     host.push_info(&format!(
         "TOPO_CHECK: {} objects — {} duplicate, {} crossing, {} apparent, {} zero-length. \
-         Markers on TOPO_ERR_* layers. Run TOPO_CLEAR to remove.",
+         Placing markers…",
         result.n_objects, n_dup, n_cross, n_app, n_zero
     ));
+
+    TOPO_RESULT.with(|r| *r.borrow_mut() = Some((result, p.marker_size)));
+    // Chain to _TOPO_PLACE via a thin interactive command so blocks are committed first.
+    host.start_interactive(Box::new(TopoPlaceCommand));
 }
 
-fn cmd_topo_batch(_host: &mut dyn HostApi) {
-    // No longer used — kept so the dispatch entry compiles.
+struct TopoPlaceCommand;
+impl InteractiveCommand for TopoPlaceCommand {
+    fn prompt(&self) -> String { String::new() }
+    fn on_point(&mut self, _: [f64; 3]) -> CommandStep { CommandStep::Done }
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        Some(DialogDef::new("Placing Markers")
+            .with_control(DialogControl::InfoText {
+                text: "Block markers are ready. Click Place to add them to the drawing.".to_string(),
+                align_h: None,
+            })
+            .submit_label("Place"))
+    }
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        match response {
+            DialogResponse::Submitted(_) => CommandStep::Dispatch("_TOPO_PLACE".to_string()),
+            _ => CommandStep::Cancel,
+        }
+    }
+}
+
+// _TOPO_PLACE: block definitions are now committed; place INSERT entities.
+fn cmd_topo_place(host: &mut dyn HostApi) {
+    let pending = TOPO_RESULT.with(|r| r.borrow_mut().take());
+    let Some((result, marker_size)) = pending else {
+        host.push_error("_TOPO_PLACE: no pending result");
+        return;
+    };
+    topo::place_insert_markers(host, &result, marker_size);
+    host.push_info("TOPO_CHECK: markers placed. Run TOPO_CLEAR to remove.");
 }
 
 fn cmd_topo_clear(host: &mut dyn HostApi) {
