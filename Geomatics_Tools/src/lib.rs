@@ -22,53 +22,6 @@ mod osm;
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use spade::handles::FixedVertexHandle;
 use std::collections::HashMap;
-use las::Read as LasRead;
-
-use ocs_plugin_api::host::document::{
-    entities::Point as OcsPoint,
-    types::Color,
-};
-
-// ── Point-cloud data types ────────────────────────────────────────────────────
-
-#[derive(Clone)]
-struct PcPoint {
-    x: f64, y: f64, z: f64,
-    r: u8, g: u8, b: u8,
-    intensity: u16,
-    classification: u8,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum PcDisplayMode { Rgb, Intensity, Classification, Elevation, Normal }
-
-/// Global point-cloud state shared across commands via thread_local.
-struct PcState {
-    points: Vec<PcPoint>,
-    z_min: f64,
-    z_max: f64,
-    display_mode: PcDisplayMode,
-    snap_classes: Vec<u8>,   // empty = all classes
-    decimation_cell: f64,    // metres per grid cell for display thinning
-}
-
-impl Default for PcState {
-    fn default() -> Self {
-        Self {
-            points: Vec::new(),
-            z_min: 0.0,
-            z_max: 1.0,
-            display_mode: PcDisplayMode::Elevation,
-            snap_classes: Vec::new(),
-            decimation_cell: 0.1,
-        }
-    }
-}
-
-std::thread_local! {
-    static PC: std::cell::RefCell<PcState> = std::cell::RefCell::new(PcState::default());
-    static PC_LAST_MSG: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
-}
 
 // ── Manifest ──────────────────────────────────────────────────────────────────
 
@@ -80,7 +33,7 @@ static MANIFEST: PluginManifest = PluginManifest {
     api_version: ApiVersion::CURRENT,
     ribbon_order: 91,
     xdata_apps: &["TINSURFACE"],
-    command_prefixes: &["TIN_", "PC_", "GEO_"],
+    command_prefixes: &["TIN_", "GEO_"],
 };
 
 // ── Ribbon ────────────────────────────────────────────────────────────────────
@@ -123,13 +76,25 @@ impl SurfaceModule {
                     ],
                 },
                 RibbonGroup {
-                    title: "Contour",
+                    title: "Output",
                     tools: vec![
                         RibbonItem::LargeTool(ToolDef {
                             id: "TIN_CONTOUR_BTN",
                             label: "Contours",
                             icon: IconKind::Glyph("〰"),
                             event: ModuleEvent::Command("TIN_CONTOUR".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TIN_EXPORT_BTN",
+                            label: "Export TIN",
+                            icon: IconKind::Glyph("⬇"),
+                            event: ModuleEvent::Command("TIN_EXPORT".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TIN_EXPLODE_BTN",
+                            label: "Explode TIN",
+                            icon: IconKind::Glyph("⬡"),
+                            event: ModuleEvent::Command("TIN_EXPLODE".to_string()),
                         }),
                     ],
                 },
@@ -1517,15 +1482,25 @@ fn cmd_tin_export_apply(host: &mut dyn HostApi) {
         return;
     }
 
+    let ext = match p.format { 0 => "dxf", 1 => "obj", _ => "stl" };
+    let out_path = {
+        let p_lower = p.output_path.to_ascii_lowercase();
+        if p_lower.ends_with(&format!(".{ext}")) {
+            p.output_path.clone()
+        } else {
+            format!("{}.{ext}", p.output_path)
+        }
+    };
+
     let result = match p.format {
-        0 => write_dxf_faces(&p.output_path, &tris),
-        1 => write_obj_faces(&p.output_path, &tris),
-        _ => write_stl_faces(&p.output_path, &tris),
+        0 => write_dxf_faces(&out_path, &tris),
+        1 => write_obj_faces(&out_path, &tris),
+        _ => write_stl_faces(&out_path, &tris),
     };
 
     match result {
         Ok(()) => host.push_info(&format!(
-            "TIN_EXPORT: {} triangles written to {}", tris.len(), p.output_path
+            "TIN_EXPORT: {} triangles written to {}", tris.len(), out_path
         )),
         Err(e) => host.push_error(&format!("TIN_EXPORT: write failed — {e}")),
     }
@@ -1602,10 +1577,13 @@ impl InteractiveCommand for TinExportCommand {
                 options: vec!["DXF (3DFACE entities)".to_string(), "OBJ (mesh)".to_string(), "STL (mesh)".to_string()],
                 default_index: 2,
             })
-            .with_control(DialogControl::Text {
+            .with_control(DialogControl::FilePicker {
                 id: "output_path".to_string(),
-                label: "Output file path with extension (e.g. C:\\Exports\\DTM.stl)".to_string(),
-                default: String::new(),
+                label: "Output file path".to_string(),
+                default_path: String::new(),
+                filter_name: "Export formats (DXF/OBJ/STL)".to_string(),
+                extensions: vec!["dxf".to_string(), "obj".to_string(), "stl".to_string()],
+                save: true,
             })
             .with_control(DialogControl::Choice {
                 id: "boundary_layer".to_string(),
@@ -1645,6 +1623,7 @@ impl InteractiveCommand for TinExportCommand {
         };
 
         let output_path = match values.get("output_path") {
+            Some(DialogValue::FilePath(s)) if !s.trim().is_empty() => s.trim().to_string(),
             Some(DialogValue::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
             _ => {
                 return CommandStep::Cancel;
@@ -2530,593 +2509,6 @@ fn slice_triangle(tri: &[[f64; 3]; 3], level: f64) -> Option<([f64; 2], [f64; 2]
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// POINT CLOUD — helpers
-// ═══════════════════════════════════════════════════════════════════════════════
-
-/// Load all .las/.laz files from a folder into the global PC state.
-fn pc_load_folder(folder: &str, cell_m: f64, classes: &[u8]) -> Result<usize, String> {
-    let entries = std::fs::read_dir(folder)
-        .map_err(|e| format!("Cannot read folder: {e}"))?;
-
-    let mut all: Vec<PcPoint> = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-        if ext != "las" && ext != "laz" { continue; }
-
-        let path_str = path.to_string_lossy().to_string();
-        let pts = load_las_file(&path_str, classes)?;
-        all.extend(pts);
-    }
-
-    if all.is_empty() {
-        return Err("No LAS/LAZ files found or no points matched the class filter".to_string());
-    }
-
-    let z_min = all.iter().map(|p| p.z).fold(f64::MAX, f64::min);
-    let z_max = all.iter().map(|p| p.z).fold(f64::MIN, f64::max);
-
-    // Spatial-grid decimation for display
-    PC.with(|pc| {
-        let mut state = pc.borrow_mut();
-        state.points = all;
-        state.z_min = z_min;
-        state.z_max = z_max;
-    });
-
-    Ok(PC.with(|pc| pc.borrow().points.len()))
-}
-
-/// Read a single LAS/LAZ file, optionally filtering by classification.
-fn load_las_file(path: &str, classes: &[u8]) -> Result<Vec<PcPoint>, String> {
-    let mut reader = las::Reader::from_path(path)
-        .map_err(|e| format!("Failed to open {path}: {e}"))?;
-
-    let mut pts: Vec<PcPoint> = Vec::new();
-    for wrapped in reader.points() {
-        let p = wrapped.map_err(|e| format!("Read error: {e}"))?;
-        let cls: u8 = u8::from(p.classification);
-        if !classes.is_empty() && !classes.contains(&cls) { continue; }
-        let (r, g, b) = match p.color {
-            Some(c) => ((c.red >> 8) as u8, (c.green >> 8) as u8, (c.blue >> 8) as u8),
-            None    => (200, 200, 200),
-        };
-        pts.push(PcPoint { x: p.x, y: p.y, z: p.z, r, g, b,
-                           intensity: p.intensity, classification: cls });
-    }
-    Ok(pts)
-}
-
-/// Keep at most one point per grid cell (first encountered).
-fn decimate_grid(pts: &[PcPoint], cell: f64) -> Vec<&PcPoint> {
-    let mut seen: HashMap<(i64, i64), ()> = HashMap::new();
-    let mut out: Vec<&PcPoint> = Vec::new();
-    for p in pts {
-        let key = ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
-        if seen.insert(key, ()).is_none() {
-            out.push(p);
-        }
-    }
-    out
-}
-
-/// Map a point to its display colour based on the current mode.
-fn pc_point_color(p: &PcPoint, mode: PcDisplayMode, z_min: f64, z_max: f64) -> Color {
-    match mode {
-        PcDisplayMode::Rgb => Color::from_rgb(p.r, p.g, p.b),
-
-        PcDisplayMode::Intensity => {
-            let v = (p.intensity as f64 / 65535.0 * 255.0) as u8;
-            Color::from_rgb(v, v, v)
-        }
-
-        PcDisplayMode::Classification => {
-            let (r, g, b): (u8, u8, u8) = match p.classification {
-                0 | 1 => (128, 128, 128), // unclassified
-                2     => (139, 115,  85), // ground — tan/brown
-                3     => (144, 238, 144), // low veg — light green
-                4     => ( 34, 139,  34), // medium veg — forest green
-                5     => (  0,  80,   0), // high veg — dark green
-                6     => (220,  50,  50), // building — red
-                7     => (255,   0, 255), // noise — magenta
-                9     => ( 64, 164, 223), // water — blue
-                17    => (255, 165,   0), // bridge — orange
-                18    => (255, 255,   0), // high noise — yellow
-                _     => (200, 200, 200),
-            };
-            Color::from_rgb(r, g, b)
-        }
-
-        PcDisplayMode::Elevation => {
-            let t = if z_max > z_min { ((p.z - z_min) / (z_max - z_min)).clamp(0.0, 1.0) } else { 0.5 };
-            // blue → cyan → green → yellow → red
-            let (r, g, b) = elevation_hue(t);
-            Color::from_rgb(r, g, b)
-        }
-
-        PcDisplayMode::Normal => {
-            // No normals in standard LAS — use intensity as a proxy
-            let v = (p.intensity as f64 / 65535.0 * 255.0) as u8;
-            Color::from_rgb(v, 200, 255u8.saturating_sub(v))
-        }
-    }
-}
-
-fn elevation_hue(t: f64) -> (u8, u8, u8) {
-    // 4-stop gradient: blue(0) → cyan(0.25) → green(0.5) → yellow(0.75) → red(1)
-    let stops: [(f64, (u8,u8,u8)); 5] = [
-        (0.00, ( 0,   0, 255)),
-        (0.25, ( 0, 255, 255)),
-        (0.50, ( 0, 255,   0)),
-        (0.75, (255, 255,   0)),
-        (1.00, (255,   0,   0)),
-    ];
-    let i = stops.partition_point(|(s,_)| *s < t).saturating_sub(1).min(3);
-    let (t0, c0) = stops[i];
-    let (t1, c1) = stops[i + 1];
-    let f = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
-    let lerp = |a: u8, b: u8| (a as f64 + f * (b as f64 - a as f64)).round() as u8;
-    (lerp(c0.0, c1.0), lerp(c0.1, c1.1), lerp(c0.2, c1.2))
-}
-
-/// Build OCS Point entities from decimated cloud with the current display mode.
-fn pc_build_entities(cell_m: f64) -> Vec<EntityType> {
-    PC.with(|pc| {
-        let state = pc.borrow();
-        let display_pts = decimate_grid(&state.points, cell_m);
-        let mode = state.display_mode;
-        let (z_min, z_max) = (state.z_min, state.z_max);
-
-        display_pts.iter().map(|p| {
-            let col = pc_point_color(p, mode, z_min, z_max);
-            let mut pt = OcsPoint::new();
-            pt.location = Vector3::new(p.x, p.y, p.z);
-            pt.common.layer = "PC_POINTS".to_string();
-            pt.common.color = col;
-            EntityType::Point(pt)
-        }).collect()
-    })
-}
-
-/// Delete all existing entities on a given layer.
-fn pc_clear_layer(host: &mut dyn HostApi, layer: &str) {
-    use ocs_plugin_api::host::document::Handle;
-    let mut handles: Vec<Handle> = Vec::new();
-    let mut off = 0u64;
-    loop {
-        let q = format!(r#"{{"layer":"{layer}","limit":2000,"offset":{off}}}"#);
-        match host.query_entities(&q) {
-            Ok(batch) if !batch.entities.is_empty() => {
-                for e in &batch.entities {
-                    handles.push(e.common().handle);
-                }
-                if batch.entities.len() < 2000 { break; }
-                off += 2000;
-            }
-            _ => break,
-        }
-    }
-    for h in handles {
-        let _ = host.remove_entity(h);
-    }
-}
-
-fn pc_clear_points(host: &mut dyn HostApi)  { pc_clear_layer(host, "PC_POINTS"); }
-fn pc_clear_section(host: &mut dyn HostApi) { pc_clear_layer(host, "PC_SECTION"); }
-
-fn cmd_pc_clear(host: &mut dyn HostApi) {
-    pc_clear_points(host);
-    pc_clear_section(host);
-    PC.with(|pc| pc.borrow_mut().points.clear());
-    host.push_info("Point cloud cleared.");
-}
-
-// ── Slice a point cloud along a section line ──────────────────────────────────
-
-struct SectionResult {
-    /// Points projected into section space: (along, elevation)
-    pts: Vec<[f64; 2]>,
-    /// World origin of the section (first picked point)
-    origin: [f64; 3],
-    /// Unit vector along the section line in world XY
-    dir: [f64; 2],
-}
-
-fn pc_slice_section(
-    ax: f64, ay: f64, bx: f64, by: f64,
-    half_width: f64,
-) -> SectionResult {
-    let dx = bx - ax;
-    let dy = by - ay;
-    let len = (dx * dx + dy * dy).sqrt().max(1e-9);
-    let (ux, uy) = (dx / len, dy / len);
-
-    let pts = PC.with(|pc| {
-        let state = pc.borrow();
-        let snap_cls = state.snap_classes.clone();
-        state.points.iter()
-            .filter(|p| {
-                if !snap_cls.is_empty() && !snap_cls.contains(&p.classification) { return false; }
-                let px = p.x - ax;
-                let py = p.y - ay;
-                let along = px * ux + py * uy;
-                let perp  = (px * uy - py * ux).abs();
-                along >= -0.5 && along <= len + 0.5 && perp <= half_width
-            })
-            .map(|p| {
-                let px = p.x - ax;
-                let py = p.y - ay;
-                let along = px * ux + py * uy;
-                [along, p.z]
-            })
-            .collect::<Vec<_>>()
-    });
-
-    SectionResult { pts, origin: [ax, ay, 0.0], dir: [ux, uy] }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// POINT CLOUD — commands
-// ═══════════════════════════════════════════════════════════════════════════════
-
-// ── PC_LOAD ───────────────────────────────────────────────────────────────────
-
-struct PcLoadCommand;
-impl PcLoadCommand { fn new() -> Self { Self } }
-
-impl InteractiveCommand for PcLoadCommand {
-    fn prompt(&self) -> String { "Set options in dialog to load point cloud tiles".to_string() }
-    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
-
-    fn modal_dialog(&self) -> Option<DialogDef> {
-        Some(DialogDef::new("Load Point Cloud Tiles")
-            .with_control(DialogControl::InfoText {
-                text: "Confirm the tile folder path and options, then click Load.".to_string(),
-                align_h: None,
-            })
-            .with_control(DialogControl::Text {
-                id: "folder".to_string(),
-                label: "Tile folder path".to_string(),
-                default: String::new(),
-            })
-            .with_control(DialogControl::Number {
-                id: "cell_m".to_string(),
-                label: "Display decimation m per cell (0.05 dense – 0.5 sparse)".to_string(),
-                default: 0.1, min: Some(0.01), max: Some(2.0), step: Some(0.05),
-            })
-            .with_control(DialogControl::Choice {
-                id: "class_filter".to_string(),
-                label: "Show / snap classes".to_string(),
-                options: vec![
-                    "All classes".to_string(),
-                    "Ground only (class 2)".to_string(),
-                    "Ground + Low veg (2,3)".to_string(),
-                    "Ground + Buildings (2,6)".to_string(),
-                    "Buildings only (class 6)".to_string(),
-                    "Unclassified + Ground (1,2)".to_string(),
-                ],
-                default_index: 0,
-            })
-            .with_control(DialogControl::Choice {
-                id: "display_mode".to_string(),
-                label: "Display colour".to_string(),
-                options: vec![
-                    "Elevation (heatmap)".to_string(),
-                    "RGB (scan colour)".to_string(),
-                    "Intensity".to_string(),
-                    "Classification".to_string(),
-                ],
-                default_index: 0,
-            })
-            .submit_label("Load"))
-    }
-
-    fn on_dialog_response(&mut self, resp: DialogResponse) -> CommandStep {
-        let values = match resp {
-            DialogResponse::Submitted(v) => v,
-            _ => return CommandStep::Cancel,
-        };
-
-        let folder = match values.get("folder") {
-            Some(DialogValue::Text(p)) if !p.trim().is_empty() => p.trim().to_string(),
-            _ => return CommandStep::Cancel,
-        };
-
-        let cell_m = match values.get("cell_m") {
-            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
-            _ => 0.1,
-        };
-
-        let classes: Vec<u8> = match values.get("class_filter") {
-            Some(DialogValue::Choice { index, .. }) => match index {
-                1 => vec![2],
-                2 => vec![2, 3],
-                3 => vec![2, 6],
-                4 => vec![6],
-                5 => vec![1, 2],
-                _ => vec![],
-            },
-            _ => vec![],
-        };
-
-        let display_mode = match values.get("display_mode") {
-            Some(DialogValue::Choice { index, .. }) => match index {
-                1 => PcDisplayMode::Rgb,
-                2 => PcDisplayMode::Intensity,
-                3 => PcDisplayMode::Classification,
-                _ => PcDisplayMode::Elevation,
-            },
-            _ => PcDisplayMode::Elevation,
-        };
-
-        match pc_load_folder(&folder, cell_m, &classes) {
-            Err(e) => {
-                PC_LAST_MSG.with(|m| *m.borrow_mut() = format!("PC_LOAD failed: {e}"));
-                return CommandStep::Dispatch("_PC_ERR".to_string());
-            }
-            Ok(n) => {
-                PC_LAST_MSG.with(|m| *m.borrow_mut() = format!("Loaded {n} points from {folder}"));
-            }
-        }
-
-        PC.with(|pc| {
-            let mut state = pc.borrow_mut();
-            state.display_mode = display_mode;
-            state.snap_classes = classes;
-            state.decimation_cell = cell_m;
-        });
-
-        let count = PC.with(|pc| pc.borrow().points.len());
-        PC_LAST_MSG.with(|m| *m.borrow_mut() = format!("Loaded {count} points — placing entities…"));
-
-        CommandStep::CommitManyAndEnd(pc_build_entities(cell_m))
-    }
-}
-
-// ── PC_DISPLAY ────────────────────────────────────────────────────────────────
-
-struct PcDisplayCommand;
-impl PcDisplayCommand { fn new() -> Self { Self } }
-
-impl InteractiveCommand for PcDisplayCommand {
-    fn prompt(&self) -> String { "Choose display mode in dialog".to_string() }
-    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
-
-    fn modal_dialog(&self) -> Option<DialogDef> {
-        Some(DialogDef::new("Change Point Cloud Display Mode")
-            .with_control(DialogControl::Choice {
-                id: "display_mode".to_string(),
-                label: "Display colour".to_string(),
-                options: vec![
-                    "Elevation (heatmap)".to_string(),
-                    "RGB (scan colour)".to_string(),
-                    "Intensity".to_string(),
-                    "Classification".to_string(),
-                    "Normal (intensity proxy)".to_string(),
-                ],
-                default_index: 0,
-            })
-            .with_control(DialogControl::Number {
-                id: "cell_m".to_string(),
-                label: "Decimation cell size m".to_string(),
-                default: 0.1, min: Some(0.01), max: Some(2.0), step: Some(0.05),
-            })
-            .submit_label("Apply"))
-    }
-
-    fn on_dialog_response(&mut self, resp: DialogResponse) -> CommandStep {
-        let values = match resp {
-            DialogResponse::Submitted(v) => v,
-            _ => return CommandStep::Cancel,
-        };
-
-        let mode = match values.get("display_mode") {
-            Some(DialogValue::Choice { index, .. }) => match index {
-                1 => PcDisplayMode::Rgb,
-                2 => PcDisplayMode::Intensity,
-                3 => PcDisplayMode::Classification,
-                4 => PcDisplayMode::Normal,
-                _ => PcDisplayMode::Elevation,
-            },
-            _ => PcDisplayMode::Elevation,
-        };
-        let cell_m = match values.get("cell_m") {
-            Some(DialogValue::Number(v)) if *v > 0.0 => *v,
-            _ => 0.1,
-        };
-
-        if PC.with(|pc| pc.borrow().points.is_empty()) {
-            return CommandStep::Cancel;
-        }
-
-        PC.with(|pc| {
-            let mut s = pc.borrow_mut();
-            s.display_mode = mode;
-            s.decimation_cell = cell_m;
-        });
-
-        CommandStep::CommitManyAndEnd(pc_build_entities(cell_m))
-    }
-}
-
-// ── PC_CLASS ──────────────────────────────────────────────────────────────────
-
-struct PcClassCommand;
-impl PcClassCommand { fn new() -> Self { Self } }
-
-impl InteractiveCommand for PcClassCommand {
-    fn prompt(&self) -> String { "Choose snap class filter in dialog".to_string() }
-    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
-
-    fn modal_dialog(&self) -> Option<DialogDef> {
-        Some(DialogDef::new("Snap / Display Class Filter")
-            .with_control(DialogControl::Choice {
-                id: "class_filter".to_string(),
-                label: "Show and snap to".to_string(),
-                options: vec![
-                    "All classes".to_string(),
-                    "Ground only (class 2)".to_string(),
-                    "Ground + Low veg (2,3)".to_string(),
-                    "Ground + Buildings (2,6)".to_string(),
-                    "Buildings only (class 6)".to_string(),
-                    "Water (class 9)".to_string(),
-                    "Unclassified (class 1)".to_string(),
-                ],
-                default_index: 1,
-            })
-            .submit_label("Apply"))
-    }
-
-    fn on_dialog_response(&mut self, resp: DialogResponse) -> CommandStep {
-        let values = match resp {
-            DialogResponse::Submitted(v) => v,
-            _ => return CommandStep::Cancel,
-        };
-
-        let classes: Vec<u8> = match values.get("class_filter") {
-            Some(DialogValue::Choice { index, .. }) => match index {
-                1 => vec![2],
-                2 => vec![2, 3],
-                3 => vec![2, 6],
-                4 => vec![6],
-                5 => vec![9],
-                6 => vec![1],
-                _ => vec![],
-            },
-            _ => vec![],
-        };
-
-        if PC.with(|pc| pc.borrow().points.is_empty()) {
-            return CommandStep::Cancel;
-        }
-
-        let cell_m = PC.with(|pc| pc.borrow().decimation_cell);
-        PC.with(|pc| pc.borrow_mut().snap_classes = classes);
-
-        CommandStep::CommitManyAndEnd(pc_build_entities(cell_m))
-    }
-}
-
-// ── PC_SECTION ────────────────────────────────────────────────────────────────
-
-struct PcSectionCommand {
-    /// First picked point (section start)
-    start: Option<[f64; 3]>,
-}
-impl PcSectionCommand { fn new() -> Self { Self { start: None } } }
-
-impl InteractiveCommand for PcSectionCommand {
-    fn prompt(&self) -> String {
-        match self.start {
-            None    => "Pick section START point (or use dialog)".to_string(),
-            Some(_) => "Pick section END point".to_string(),
-        }
-    }
-
-    fn on_point(&mut self, pt: [f64; 3]) -> CommandStep {
-        match self.start {
-            None => {
-                self.start = Some(pt);
-                CommandStep::NeedPoint
-            }
-            Some(a) => {
-                // Both points picked — show dialog for corridor/placement options
-                let _ = a; // stored; dialog will ask for repeat of coords or we use them
-                // For simplicity, store end and show the section dialog
-                // We pass the section line through the dialog defaults
-                self.start = Some(a); // keep start
-                // Return NeedPoint would loop — instead open dialog via Dispatch workaround
-                // The dialog modal_dialog is already shown; on_point switches to dialog flow
-                // We'll store the second point and immediately trigger the dialog
-                let _ = pt;
-                CommandStep::Done
-            }
-        }
-    }
-
-    fn modal_dialog(&self) -> Option<DialogDef> {
-        let (def_ax, def_ay) = self.start.map(|p| (p[0], p[1])).unwrap_or((0.0, 0.0));
-        Some(DialogDef::new("Cross-Section from Point Cloud")
-            .with_control(DialogControl::Number {
-                id: "ax".to_string(), label: "Start X".to_string(),
-                default: def_ax, min: None, max: None, step: Some(1.0),
-            })
-            .with_control(DialogControl::Number {
-                id: "ay".to_string(), label: "Start Y".to_string(),
-                default: def_ay, min: None, max: None, step: Some(1.0),
-            })
-            .with_control(DialogControl::Number {
-                id: "bx".to_string(), label: "End X".to_string(),
-                default: def_ax, min: None, max: None, step: Some(1.0),
-            })
-            .with_control(DialogControl::Number {
-                id: "by".to_string(), label: "End Y".to_string(),
-                default: def_ay, min: None, max: None, step: Some(1.0),
-            })
-            .with_control(DialogControl::Number {
-                id: "half_width".to_string(),
-                label: "Corridor half-width m (± distance from line)".to_string(),
-                default: 0.5, min: Some(0.01), max: None, step: Some(0.1),
-            })
-            .with_control(DialogControl::Number {
-                id: "offset_x".to_string(),
-                label: "Place section: offset X m from start (0 = in-place)".to_string(),
-                default: 0.0, min: None, max: None, step: Some(10.0),
-            })
-            .with_control(DialogControl::Number {
-                id: "offset_y".to_string(),
-                label: "Place section: offset Y m from start (0 = in-place)".to_string(),
-                default: 0.0, min: None, max: None, step: Some(10.0),
-            })
-            .submit_label("Generate Section"))
-    }
-
-    fn on_dialog_response(&mut self, resp: DialogResponse) -> CommandStep {
-        let values = match resp {
-            DialogResponse::Submitted(v) => v,
-            _ => return CommandStep::Cancel,
-        };
-
-        macro_rules! num {
-            ($k:expr, $d:expr) => {
-                match values.get($k) { Some(DialogValue::Number(v)) => *v, _ => $d }
-            }
-        }
-
-        let ax = num!("ax", 0.0);
-        let ay = num!("ay", 0.0);
-        let bx = num!("bx", 0.0);
-        let by = num!("by", 0.0);
-        let half_width = num!("half_width", 0.5).max(0.01);
-        let off_x = num!("offset_x", 0.0);
-        let off_y = num!("offset_y", 0.0);
-
-        if PC.with(|pc| pc.borrow().points.is_empty()) {
-            return CommandStep::Cancel;
-        }
-
-        let result = pc_slice_section(ax, ay, bx, by, half_width);
-        if result.pts.is_empty() { return CommandStep::Done; }
-
-        let (z_min, z_max) = PC.with(|pc| (pc.borrow().z_min, pc.borrow().z_max));
-        let orig_x = ax + off_x;
-        let orig_y = ay + off_y;
-
-        let entities: Vec<EntityType> = result.pts.iter().map(|[along, elev]| {
-            let t = if z_max > z_min { ((elev - z_min) / (z_max - z_min)).clamp(0.0, 1.0) } else { 0.5 };
-            let col = elevation_hue(t);
-            let mut pt = OcsPoint::new();
-            pt.location = Vector3::new(orig_x + along, orig_y, *elev);
-            pt.common.layer = "PC_SECTION".to_string();
-            pt.common.color = Color::from_rgb(col.0, col.1, col.2);
-            EntityType::Point(pt)
-        }).collect();
-
-        CommandStep::CommitManyAndEnd(entities)
-    }
-}
 
 // ── GEO_LOCATION — open built-in GEOGRAPHICLOCATION dialog ───────────────────
 

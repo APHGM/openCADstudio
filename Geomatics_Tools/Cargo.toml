@@ -12,7 +12,6 @@ crate-type = ["cdylib"]
 # Pinned to OCS v2026.48 (API v33) — CI patches this to the latest release
 ocs_plugin_api = { git = "https://github.com/HakanSeven12/OpenCADStudio.git", rev = "fe7adfcef1475a785961500cdce7965ce2fb0a2a", features = ["host"] }
 spade = "2"
-las   = { version = "0.8", features = ["laz"] }
 # OSM basemap: HTTP tile fetch and PNG composition
 ureq    = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 image   = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
