@@ -2801,9 +2801,27 @@ std::thread_local! {
         std::cell::RefCell::new(None);
     static TOPO_RESULT: std::cell::RefCell<Option<(topo::TopoResult, f64)>> =
         std::cell::RefCell::new(None);
+    // Layer names found in the document, populated before the dialog opens.
+    static TOPO_LAYERS: std::cell::RefCell<Vec<String>> =
+        std::cell::RefCell::new(Vec::new());
 }
 
 fn cmd_topo_check(host: &mut dyn HostApi) {
+    // Scan document for unique layer names so the dialog can show checkboxes.
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut off = 0u64;
+    loop {
+        let q = format!(r#"{{"limit":500,"offset":{off}}}"#);
+        let page = match host.query_entities(&q) { Ok(p) => p, Err(_) => break };
+        for e in &page.entities {
+            let l = topo::entity_layer(e);
+            if !l.is_empty() && !l.starts_with(topo::LAYER_PREFIX) {
+                seen.insert(l);
+            }
+        }
+        match page.next_offset { Some(n) => off = n, None => break }
+    }
+    TOPO_LAYERS.with(|tl| *tl.borrow_mut() = seen.into_iter().collect());
     host.start_interactive(Box::new(TopoCheckCommand { applied: false }));
 }
 
@@ -2860,10 +2878,22 @@ impl InteractiveCommand for TopoCheckCommand {
                 max: None,
                 step: Some(0.1),
             })
-            .with_control(DialogControl::Text {
-                id: "layers".to_string(),
-                label: "Layers to check (comma-separated, empty = all layers)".to_string(),
-                default: String::new(),
+            .with_control(DialogControl::InfoText {
+                text: "Layers to check (uncheck to exclude; all checked = check everything):".to_string(),
+                align_h: None,
+            })
+            .with_control({
+                // Build one checkbox per layer found in the document.
+                let layers = TOPO_LAYERS.with(|tl| tl.borrow().clone());
+                // Wrap all layer checkboxes in a Column control.
+                let checkboxes: Vec<DialogControl> = layers.iter().enumerate()
+                    .map(|(i, name)| DialogControl::Checkbox {
+                        id: format!("ly_{i}"),
+                        label: name.clone(),
+                        default: true,
+                    })
+                    .collect();
+                DialogControl::Column { controls: checkboxes, align_h: None, align_v: None }
             })
             .submit_label("Run Check"))
     }
@@ -2879,9 +2909,21 @@ impl InteractiveCommand for TopoCheckCommand {
             Some(DialogValue::Number(v)) => *v,
             _ => def,
         };
-        let txt = |id: &str| match values.get(id) {
-            Some(DialogValue::Text(v)) => v.clone(),
-            _ => String::new(),
+        // Build the layer list from per-layer checkboxes.
+        let layer_names = TOPO_LAYERS.with(|tl| tl.borrow().clone());
+        let checked_layers: Vec<String> = layer_names.iter().enumerate()
+            .filter(|(i, _)| {
+                let key = format!("ly_{i}");
+                // Unchecked = Bool(false); default is true; missing = treat as checked.
+                !matches!(values.get(&key), Some(DialogValue::Bool(false)))
+            })
+            .map(|(_, name)| name.clone())
+            .collect();
+        // If all layers are checked, pass empty (= no filter = check all).
+        let layers = if checked_layers.len() == layer_names.len() {
+            String::new()
+        } else {
+            checked_layers.join(",")
         };
         let params = TopoCheckParams {
             duplicates:   tog("dup"),
@@ -2890,7 +2932,7 @@ impl InteractiveCommand for TopoCheckCommand {
             zero:         tog("zero"),
             apparent_tol: num("apparent_tol", 0.1),
             marker_size:  num("marker_size", 0.0),
-            layers:       txt("layers"),
+            layers,
         };
         TOPO_PARAMS.with(|p| *p.borrow_mut() = Some(params));
         self.applied = true;

@@ -15,7 +15,7 @@ use ocs_plugin_api::host::document::{
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const GEOM_NOISE: f64 = 1e-9;
-const LAYER_PREFIX: &str = "TOPO_ERR";
+pub const LAYER_PREFIX: &str = "TOPO_ERR";
 
 // ACI colours: 1=red, 2=yellow, 4=cyan, 6=magenta, 7=white
 const COLOR_DUPLICATE: i16 = 2;   // yellow
@@ -131,7 +131,7 @@ fn entity_handle(e: &EntityType) -> Option<ocs_plugin_api::host::Handle> {
     })
 }
 
-fn entity_layer(e: &EntityType) -> String {
+pub fn entity_layer(e: &EntityType) -> String {
     match e {
         EntityType::Line(x)       => x.common.layer.clone(),
         EntityType::LwPolyline(x) => x.common.layer.clone(),
