@@ -1,6 +1,6 @@
 use ocs_plugin_api::host::{
     BuiltinPlugin, CommandRequest, CommandStep, HostApi, HostNotification,
-    InteractiveCommand, TableOperation,
+    InteractiveCommand, TableOperation, LayerConfig, HostSettingValue,
     ExtendedDataRecord, XDataValue,
 };
 use ocs_plugin_api::manifest::{ApiVersion, PluginManifest};
@@ -2972,10 +2972,19 @@ fn cmd_topo_clear(host: &mut dyn HostApi) {
 // ── Layer utility commands ────────────────────────────────────────────────────
 
 fn cmd_layers_off(host: &mut dyn HostApi) {
-    // "-LAYER OFF *" prompts "Current layer will be turned off, continue? <Yes>:"
-    // Send N to skip turning off the current layer.
+    // Read current layer name before turning anything off.
+    let current = match host.system_variable("CLAYER") {
+        Some(ocs_plugin_api::host::HostSettingValue::Text(n)) => n,
+        _ => "0".to_string(),
+    };
+    // Turn off ALL layers (answer Y to current-layer prompt), then restore current.
     let _ = host.run_command(ocs_plugin_api::host::CommandRequest::RunQuiet {
-        line: "-LAYER\nOFF\n*\nN\n\n".to_string(),
+        line: "-LAYER\nOFF\n*\nY\n\n".to_string(),
+    });
+    let _ = host.modify_layer(LayerConfig {
+        name: current,
+        off: Some(false),
+        ..Default::default()
     });
     host.push_info("1: all layers off (current layer stays on).");
 }
