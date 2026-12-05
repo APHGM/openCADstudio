@@ -17,7 +17,7 @@ use ocs_plugin_api::host::document::{
 };
 
 mod osm;
-
+mod topo;
 
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use spade::handles::FixedVertexHandle;
@@ -33,7 +33,7 @@ static MANIFEST: PluginManifest = PluginManifest {
     api_version: ApiVersion::CURRENT,
     ribbon_order: 91,
     xdata_apps: &["TINSURFACE"],
-    command_prefixes: &["TIN_", "GEO_"],
+    command_prefixes: &["TIN_", "GEO_", "TOPO_"],
 };
 
 // ── Ribbon ────────────────────────────────────────────────────────────────────
@@ -95,6 +95,23 @@ impl SurfaceModule {
                             label: "Explode TIN",
                             icon: IconKind::Glyph("⬡"),
                             event: ModuleEvent::Command("TIN_EXPLODE".to_string()),
+                        }),
+                    ],
+                },
+                RibbonGroup {
+                    title: "Topology",
+                    tools: vec![
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TOPO_CHECK_BTN",
+                            label: "Topo Check",
+                            icon: IconKind::Glyph("⚠"),
+                            event: ModuleEvent::Command("TOPO_CHECK".to_string()),
+                        }),
+                        RibbonItem::LargeTool(ToolDef {
+                            id: "TOPO_CLEAR_BTN",
+                            label: "Clear Markers",
+                            icon: IconKind::Glyph("✕"),
+                            event: ModuleEvent::Command("TOPO_CLEAR".to_string()),
                         }),
                     ],
                 },
@@ -168,6 +185,9 @@ impl BuiltinPlugin for SurfacePlugin {
             "GEO_LOCATION"        => { cmd_geo_location(host);      true }
             "GEO_BASEMAP"         => { cmd_geo_basemap(host);       true }
             "GEO_ABOUT"           => { cmd_geo_about(host);         true }
+            "TOPO_CHECK"          => { cmd_topo_check(host);        true }
+            "_TOPO_APPLY"         => { cmd_topo_apply(host);        true }
+            "TOPO_CLEAR"          => { cmd_topo_clear(host);        true }
             _ => false,
         }
     }
@@ -2754,4 +2774,163 @@ impl InteractiveCommand for GeoAboutCommand {
 
 fn cmd_geo_about(host: &mut dyn HostApi) {
     host.start_interactive(Box::new(GeoAboutCommand::new()));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// TOPO_CHECK — topology error detection
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone)]
+struct TopoCheckParams {
+    duplicates: bool,
+    crossings:  bool,
+    apparent:   bool,
+    zero:       bool,
+    apparent_tol: f64,
+    marker_size:  f64,
+}
+
+std::thread_local! {
+    static TOPO_PARAMS: std::cell::RefCell<Option<TopoCheckParams>> =
+        std::cell::RefCell::new(None);
+}
+
+fn cmd_topo_check(host: &mut dyn HostApi) {
+    host.start_interactive(Box::new(TopoCheckCommand { applied: false }));
+}
+
+struct TopoCheckCommand { applied: bool }
+
+impl InteractiveCommand for TopoCheckCommand {
+    fn prompt(&self) -> String { "Set topology check options".to_string() }
+    fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep { CommandStep::Done }
+
+    fn modal_dialog(&self) -> Option<DialogDef> {
+        if self.applied { return None; }
+        Some(DialogDef::new("Topology Check")
+            .with_control(DialogControl::InfoText {
+                text: "Marks errors on TOPO_ERR_* layers. Source geometry is not changed.".to_string(),
+                align_h: None,
+            })
+            .with_control(DialogControl::Choice {
+                id: "dup".to_string(),
+                label: "Detect Duplicates".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                default_index: 0,
+            })
+            .with_control(DialogControl::Choice {
+                id: "cross".to_string(),
+                label: "Detect Crossings / Overlaps".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                default_index: 0,
+            })
+            .with_control(DialogControl::Choice {
+                id: "apparent".to_string(),
+                label: "Detect Apparent Intersections (gaps)".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                default_index: 0,
+            })
+            .with_control(DialogControl::Choice {
+                id: "zero".to_string(),
+                label: "Detect Zero-Length Objects".to_string(),
+                options: vec!["Yes".to_string(), "No".to_string()],
+                default_index: 0,
+            })
+            .with_control(DialogControl::Number {
+                id: "apparent_tol".to_string(),
+                label: "Apparent intersection tolerance (drawing units, 0 = off)".to_string(),
+                default: 0.1,
+                min: Some(0.0),
+                max: None,
+                step: Some(0.05),
+            })
+            .with_control(DialogControl::Number {
+                id: "marker_size".to_string(),
+                label: "Marker size (drawing units, 0 = auto)".to_string(),
+                default: 0.0,
+                min: Some(0.0),
+                max: None,
+                step: Some(0.1),
+            })
+            .submit_label("Run Check"))
+    }
+
+    fn on_dialog_response(&mut self, response: DialogResponse) -> CommandStep {
+        if self.applied { return CommandStep::Done; }
+        let values = match response {
+            DialogResponse::Cancelled => return CommandStep::Cancel,
+            DialogResponse::Submitted(v) => v,
+        };
+        let tog = |id: &str| matches!(values.get(id), Some(DialogValue::Choice { index: 0, .. }));
+        let num = |id: &str, def: f64| match values.get(id) {
+            Some(DialogValue::Number(v)) => *v,
+            _ => def,
+        };
+        let params = TopoCheckParams {
+            duplicates:   tog("dup"),
+            crossings:    tog("cross"),
+            apparent:     tog("apparent"),
+            zero:         tog("zero"),
+            apparent_tol: num("apparent_tol", 0.1),
+            marker_size:  num("marker_size", 0.0),
+        };
+        TOPO_PARAMS.with(|p| *p.borrow_mut() = Some(params));
+        self.applied = true;
+        CommandStep::Dispatch("_TOPO_APPLY".to_string())
+    }
+}
+
+fn cmd_topo_apply(host: &mut dyn HostApi) {
+    let params = TOPO_PARAMS.with(|p| p.borrow_mut().take());
+    let Some(p) = params else {
+        host.push_error("_TOPO_APPLY: no pending parameters");
+        return;
+    };
+
+    host.push_info("TOPO_CHECK: scanning document…");
+
+    // Erase previous markers first
+    topo::erase_markers(host);
+
+    // Ensure marker blocks exist
+    topo::ensure_marker_blocks(host);
+
+    // Run the check
+    let result = topo::run_check(
+        host,
+        p.duplicates,
+        p.crossings,
+        p.apparent,
+        p.zero,
+        p.apparent_tol,
+    );
+
+    let n_dup  = result.errors.iter().filter(|e| e.action == "duplicate").count();
+    let n_cross= result.errors.iter().filter(|e| e.action == "crossing").count();
+    let n_app  = result.errors.iter().filter(|e| e.action == "apparent").count();
+    let n_zero = result.errors.iter().filter(|e| e.action == "zero").count();
+
+    if result.errors.is_empty() {
+        host.push_info(&format!(
+            "TOPO_CHECK: no errors found in {} objects.", result.n_objects
+        ));
+        return;
+    }
+
+    host.begin_undo_group("TOPO_CHECK markers");
+    topo::place_markers(host, &result, p.marker_size);
+    host.end_undo_group();
+
+    host.push_info(&format!(
+        "TOPO_CHECK: {} objects scanned — {} duplicate, {} crossing, {} apparent, {} zero-length. \
+         Markers on TOPO_ERR_* layers. Run TOPO_CLEAR to remove.",
+        result.n_objects, n_dup, n_cross, n_app, n_zero
+    ));
+}
+
+fn cmd_topo_clear(host: &mut dyn HostApi) {
+    host.begin_undo_group("TOPO_CLEAR");
+    topo::erase_markers(host);
+    host.end_undo_group();
+    host.push_info("TOPO_CLEAR: all topology markers removed.");
 }
