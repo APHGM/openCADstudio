@@ -18,6 +18,7 @@ use ocs_plugin_api::host::document::{
 
 mod osm;
 mod topo;
+mod topo_py;
 
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use spade::handles::FixedVertexHandle;
@@ -2953,18 +2954,31 @@ fn cmd_topo_apply(host: &mut dyn HostApi) {
 
     host.push_info("TOPO_CHECK: scanning document…");
     topo::erase_markers(host);
-    // Block definitions committed at end of this dispatch, before _TOPO_PLACE runs.
     topo::ensure_marker_blocks(host);
 
-    let result = topo::run_check(
-        host,
-        p.duplicates,
-        p.crossings,
-        p.apparent,
-        p.zero,
-        p.apparent_tol,
-        &p.layers,
-    );
+    // Parse layer filter from comma-separated string.
+    let layer_list: Vec<String> = if p.layers.trim().is_empty() {
+        vec![]
+    } else {
+        p.layers.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+
+    let opts = topo_py::PyTopoOptions {
+        duplicates:   p.duplicates,
+        crossings:    p.crossings,
+        apparent:     p.apparent,
+        zero:         p.zero,
+        apparent_tol: p.apparent_tol,
+        layers:       layer_list,
+    };
+
+    let result = match topo_py::run(host, &opts) {
+        Ok(r) => r,
+        Err(e) => {
+            host.push_error(&format!("TOPO_CHECK: {e}"));
+            return;
+        }
+    };
 
     let n_dup   = result.errors.iter().filter(|e| e.action == "duplicate").count();
     let n_cross = result.errors.iter().filter(|e| e.action == "crossing").count();
@@ -2972,16 +2986,13 @@ fn cmd_topo_apply(host: &mut dyn HostApi) {
     let n_zero  = result.errors.iter().filter(|e| e.action == "zero").count();
 
     if result.errors.is_empty() {
-        host.push_info(&format!(
-            "TOPO_CHECK: {} objects scanned — no errors found.", result.n_objects
-        ));
+        host.push_info("TOPO_CHECK: scan complete — no errors found.");
         return;
     }
 
     host.push_info(&format!(
-        "TOPO_CHECK: {} objects — {} duplicate, {} crossing, {} apparent, {} zero-length. \
-         Placing markers…",
-        result.n_objects, n_dup, n_cross, n_app, n_zero
+        "TOPO_CHECK: {} duplicate, {} crossing, {} apparent, {} zero-length. Placing markers…",
+        n_dup, n_cross, n_app, n_zero
     ));
 
     TOPO_RESULT.with(|r| *r.borrow_mut() = Some((result, p.marker_size)));
